@@ -1,0 +1,6 @@
+{
+  "name": "استوديو بوت برق",
+  "description": "أداة متكاملة لتصميم وضبط قالب بوت ديسكورد للخلفيات والبنرات والبروفايلات مع تسمية تلقائية للصور وإرسالها كإمبد بزر تحميل واحد وتصدير كود البوت جاهزاً للتشغيل.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
