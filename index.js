@@ -292,12 +292,126 @@ async function enhanceToSuperHD(buffer, role) {
   return { buffer: hqJpgBuffer, ext: 'jpg' };
 }
 
+// صانع ملف ZIP يدعم أسماء الملفات العربية (UTF-8) بدون أي مكتبات إضافية أو ضغط يقلل الجودة
+const ZIP_CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  ZIP_CRC_TABLE[n] = c >>> 0;
+}
+
+function zipCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = ZIP_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function createUtf8ZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const crc = zipCrc32(data);
+    const size = data.length;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8 flag للأسماء العربية
+    local.writeUInt16LE(0, 8); // STORE بدون فقدان جودة
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(size, 18);
+    local.writeUInt32LE(size, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(local, nameBuf, data);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8); // UTF-8 flag
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(size, 20);
+    central.writeUInt32LE(size, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+
+    offset += 30 + nameBuf.length + size;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+function getMimeByExt(ext) {
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'zip') return 'application/zip';
+  return 'image/png';
+}
+
+/**
+ * رفع الملف بجودته الأصلية (Lossless) على استضافة روابط دائمة
+ * حتى يعمل زر التحميل دائماً حتى لو أُعيد تشغيل البوت أو كان البوت طافياً تماماً.
+ */
+async function uploadPermanentFile(buffer, filename, mimeType) {
+  try {
+    const form = new FormData();
+    form.append('reqtype', 'fileupload');
+    form.append('fileToUpload', new Blob([buffer], { type: mimeType }), filename);
+    const res = await fetch('https://catbox.moe/user/api.php', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(25000),
+    });
+    if (res.ok) {
+      const url = (await res.text()).trim();
+      if (url.startsWith('https://')) return url;
+    }
+  } catch (err) {
+    console.warn('تعذر الرفع على catbox، جاري التجربة على البديل:', err.message);
+  }
+
+  try {
+    const form = new FormData();
+    form.append('files[]', new Blob([buffer], { type: mimeType }), filename);
+    const res = await fetch('https://pomf2.lain.la/upload.php', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(25000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const url = json?.files?.[0]?.url;
+      if (typeof url === 'string' && url.startsWith('https://')) return url;
+    }
+  } catch (err) {
+    console.warn('تعذر الرفع على البديل:', err.message);
+  }
+
+  return null;
+}
+
 async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
   const postId = crypto.randomBytes(6).toString('hex');
   const postFolder = path.join(UPLOADS_DIR, postId);
   fs.mkdirSync(postFolder, { recursive: true });
 
   const savedFiles = [];
+  const rawEntries = [];
   let bannerData = null;
   let avatarData = null;
 
@@ -312,6 +426,7 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const localFile = path.join(postFolder, `banner.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'banner', renamedName, localFile });
+    rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
     bannerData = { buffer: result.buffer, animated };
   }
 
@@ -326,10 +441,25 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const localFile = path.join(postFolder, `avatar.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'avatar', renamedName, localFile });
+    rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
     avatarData = { buffer: result.buffer, animated };
   }
 
   savePostRecord(postId, savedFiles);
+
+  // رفع رابط تحميل دائم يعمل حتى لو البوت طفى واشتغل أو كان طافياً تماماً
+  let permanentUrl = null;
+  if (rawEntries.length === 1) {
+    const single = rawEntries[0];
+    permanentUrl = await uploadPermanentFile(
+      single.data,
+      `barq.${single.ext}`,
+      getMimeByExt(single.ext)
+    );
+  } else if (rawEntries.length > 1) {
+    const zipBuffer = createUtf8ZipBuffer(rawEntries);
+    permanentUrl = await uploadPermanentFile(zipBuffer, 'barq-pack.zip', 'application/zip');
+  }
 
   const tplImg = await loadImage(path.resolve(config.template.path));
   const hasAnimatedGif = Boolean(bannerData?.animated || avatarData?.animated);
@@ -413,10 +543,16 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     new TextDisplayBuilder().setContent(subtextLine)
   );
 
-  const downloadButton = new ButtonBuilder()
-    .setCustomId(`barq_dl:${postId}`)
-    .setLabel(config.button.label || 'تحميل الصور')
-    .setStyle(ButtonStyle.Secondary);
+  // زر رابط مباشر (ButtonStyle.Link) يعمل دائماً حتى لو البوت طافي تماماً!
+  const downloadButton = permanentUrl
+    ? new ButtonBuilder()
+        .setLabel(config.button.label || 'تحميل الصور')
+        .setStyle(ButtonStyle.Link)
+        .setURL(permanentUrl)
+    : new ButtonBuilder()
+        .setCustomId(`barq_dl:${postId}`)
+        .setLabel(config.button.label || 'تحميل الصور')
+        .setStyle(ButtonStyle.Secondary);
 
   const row = new ActionRowBuilder().addComponents(downloadButton);
 

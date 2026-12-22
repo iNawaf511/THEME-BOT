@@ -427,6 +427,115 @@ async function enhanceToSuperHD(buffer, role) {
   return { buffer: hqJpgBuffer, ext: 'jpg' };
 }
 
+// صانع ملف ZIP يدعم أسماء الملفات العربية (UTF-8) بدون مكتبات إضافية وبدون فقدان جودة
+const ZIP_CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  ZIP_CRC_TABLE[n] = c >>> 0;
+}
+
+function zipCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = ZIP_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function createUtf8ZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const crc = zipCrc32(data);
+    const size = data.length;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(size, 18);
+    local.writeUInt32LE(size, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(local, nameBuf, data);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(size, 20);
+    central.writeUInt32LE(size, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+
+    offset += 30 + nameBuf.length + size;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+function getMimeByExt(ext) {
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'zip') return 'application/zip';
+  return 'image/png';
+}
+
+async function uploadPermanentFile(buffer, filename, mimeType) {
+  try {
+    const form = new FormData();
+    form.append('reqtype', 'fileupload');
+    form.append('fileToUpload', new Blob([buffer], { type: mimeType }), filename);
+    const res = await fetch('https://catbox.moe/user/api.php', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(25000),
+    });
+    if (res.ok) {
+      const url = (await res.text()).trim();
+      if (url.startsWith('https://')) return url;
+    }
+  } catch (err) {
+    console.warn('catbox fallback:', err.message);
+  }
+
+  try {
+    const form = new FormData();
+    form.append('files[]', new Blob([buffer], { type: mimeType }), filename);
+    const res = await fetch('https://pomf2.lain.la/upload.php', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(25000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const url = json?.files?.[0]?.url;
+      if (typeof url === 'string' && url.startsWith('https://')) return url;
+    }
+  } catch (err) {
+    console.warn('pomf2 fallback:', err.message);
+  }
+
+  return null;
+}
+
 /**
  * يعالج خياري الأمر (الصورة / البنر)، يرقّي الصور تلقائياً إلى Super HD،
  * يغيّر أسماء الملفات تلقائياً إلى (بنر برق / بروفايل برق)، ويولّد PNG أو GIF متحركة داخل الإمبد.
@@ -437,6 +546,7 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
   fs.mkdirSync(postFolder, { recursive: true });
 
   const savedFiles = [];
+  const rawEntries = [];
   let bannerData = null;
   let avatarData = null;
 
@@ -451,6 +561,7 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const localFile = path.join(postFolder, \`banner.\${result.ext}\`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'banner', renamedName, localFile });
+    rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
     bannerData = { buffer: result.buffer, animated };
   }
 
@@ -465,10 +576,24 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const localFile = path.join(postFolder, \`avatar.\${result.ext}\`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'avatar', renamedName, localFile });
+    rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
     avatarData = { buffer: result.buffer, animated };
   }
 
   savePostRecord(postId, savedFiles);
+
+  let permanentUrl = null;
+  if (rawEntries.length === 1) {
+    const single = rawEntries[0];
+    permanentUrl = await uploadPermanentFile(
+      single.data,
+      \`barq.\${single.ext}\`,
+      getMimeByExt(single.ext)
+    );
+  } else if (rawEntries.length > 1) {
+    const zipBuffer = createUtf8ZipBuffer(rawEntries);
+    permanentUrl = await uploadPermanentFile(zipBuffer, 'barq-pack.zip', 'application/zip');
+  }
 
   const tplImg = await loadImage(path.resolve(config.template.path));
   const hasAnimatedGif = Boolean(bannerData?.animated || avatarData?.animated);
@@ -555,10 +680,16 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     new TextDisplayBuilder().setContent(subtextLine)
   );
 
-  const downloadButton = new ButtonBuilder()
-    .setCustomId(\`barq_dl:\${postId}\`)
-    .setLabel(config.button.label || 'تحميل الصور')
-    .setStyle(ButtonStyle.Secondary);
+  // زر رابط مباشر دائم يعمل حتى لو البوت طفى واشتغل أو كان طافياً تماماً!
+  const downloadButton = permanentUrl
+    ? new ButtonBuilder()
+        .setLabel(config.button.label || 'تحميل الصور')
+        .setStyle(ButtonStyle.Link)
+        .setURL(permanentUrl)
+    : new ButtonBuilder()
+        .setCustomId(\`barq_dl:\${postId}\`)
+        .setLabel(config.button.label || 'تحميل الصور')
+        .setStyle(ButtonStyle.Secondary);
 
   const row = new ActionRowBuilder().addComponents(downloadButton);
 
@@ -596,7 +727,7 @@ client.once('ready', async () => {
           .setRequired(false)
       );
 
-    const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
     if (process.env.GUILD_ID) {
       await rest.put(
         Routes.applicationGuildCommands(clientId, process.env.GUILD_ID),
@@ -677,7 +808,22 @@ client.on('interactionCreate', async (interaction) => {
   }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+const BOT_TOKEN = (
+  process.env.DISCORD_TOKEN ||
+  process.env.TOKEN ||
+  process.env.BOT_TOKEN ||
+  process.env.DISCORD_BOT_TOKEN ||
+  ''
+)
+  .trim()
+  .replace(/^["']|["']$/g, '');
+
+if (!BOT_TOKEN) {
+  console.error('لم يتم العثور على التوكن في المتغيرات البيئية. أضف DISCORD_TOKEN في إعدادات الاستضافة.');
+  process.exit(1);
+}
+
+client.login(BOT_TOKEN);
 `;
 
   const readmeMd = `# ${settings.botName} — بوت ديسكورد للبنرات والبروفايلات (يدعم GIF)
