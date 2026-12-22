@@ -22,7 +22,6 @@ import {
 import { createCanvas, ImageData, loadImage } from '@napi-rs/canvas';
 import omggifPkg from 'omggif';
 import gifencPkg from 'gifenc';
-import sharp from 'sharp';
 
 const { GifReader } = omggifPkg;
 const { GIFEncoder, applyPalette, quantize } = gifencPkg;
@@ -230,12 +229,13 @@ async function fetchBuffer(url) {
 }
 
 /**
- * ترقية تلقائية لأي صورة ثابتة إلى أعلى جودة Super HD دون تقليل دقة الصور العالية أصلاً
+ * ترقية تلقائية لأي صورة ثابتة إلى أعلى جودة Super HD باستخدام @napi-rs/canvas
+ * دون الحاجة لمكتبة sharp الثقيلة ودون تقليل دقة الصور العالية أصلاً.
  */
 async function enhanceToSuperHD(buffer, role) {
-  const meta = await sharp(buffer).metadata();
-  const srcW = meta.width || 1024;
-  const srcH = meta.height || 1024;
+  const img = await loadImage(buffer);
+  const srcW = img.width || 1024;
+  const srcH = img.height || 1024;
 
   const targetMinLong = role === 'banner' ? 1920 : 1024;
   const currentLong = Math.max(srcW, srcH);
@@ -245,35 +245,50 @@ async function enhanceToSuperHD(buffer, role) {
     scale = Math.min(2, targetMinLong / Math.max(1, currentLong));
   }
 
-  let pipeline = sharp(buffer).rotate();
-  if (scale > 1.02) {
-    pipeline = pipeline.resize({
-      width: Math.round(srcW * scale),
-      height: Math.round(srcH * scale),
-      kernel: sharp.kernel.lanczos3,
-      withoutEnlargement: false,
-    });
+  const outW = Math.max(1, Math.round(srcW * scale));
+  const outH = Math.max(1, Math.round(srcH * scale));
+
+  const canvas = createCanvas(outW, outH);
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, outW, outH);
+
+  // تحسين الحدة والوضوح (Unsharp Mask + Micro-Contrast)
+  const imgData = ctx.getImageData(0, 0, outW, outH);
+  const src = new Uint8ClampedArray(imgData.data);
+  const dst = imgData.data;
+  const amount = 0.42;
+  const contrast = 1.035;
+
+  for (let y = 1; y < outH - 1; y++) {
+    const row = y * outW;
+    for (let x = 1; x < outW - 1; x++) {
+      const idx = (row + x) * 4;
+      const up = ((y - 1) * outW + x) * 4;
+      const dn = ((y + 1) * outW + x) * 4;
+      const lt = (row + x - 1) * 4;
+      const rt = (row + x + 1) * 4;
+
+      for (let c = 0; c < 3; c++) {
+        const center = src[idx + c];
+        const blur =
+          (src[up + c] + src[dn + c] + src[lt + c] + src[rt + c] + center * 4) * 0.125;
+        const sharpened = center + (center - blur) * amount;
+        const v = Math.round((sharpened - 128) * contrast + 128);
+        dst[idx + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+      }
+    }
   }
+  ctx.putImageData(imgData, 0, 0);
 
-  const enhanced = pipeline
-    .sharpen({ sigma: 1.15, m1: 1.2, m2: 2.5 })
-    .linear(1.035, -4);
-
-  const pngBuffer = await enhanced
-    .clone()
-    .png({ compressionLevel: 9, adaptiveFiltering: true })
-    .toBuffer();
-
+  const pngBuffer = await canvas.encode('png');
   const MAX_DISCORD_BYTES = 9.5 * 1024 * 1024;
   if (pngBuffer.length <= MAX_DISCORD_BYTES) {
     return { buffer: pngBuffer, ext: 'png' };
   }
 
-  const hqJpgBuffer = await enhanced
-    .clone()
-    .jpeg({ quality: 98, chromaSubsampling: '4:4:4', mozjpeg: true })
-    .toBuffer();
-
+  const hqJpgBuffer = await canvas.encode('jpeg', 98);
   return { buffer: hqJpgBuffer, ext: 'jpg' };
 }
 
