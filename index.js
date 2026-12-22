@@ -453,7 +453,7 @@ client.once('ready', async () => {
           .setRequired(false)
       );
 
-    const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
     if (process.env.GUILD_ID) {
       await rest.put(
         Routes.applicationGuildCommands(clientId, process.env.GUILD_ID),
@@ -532,4 +532,19 @@ client.on('interactionCreate', async (interaction) => {
   }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+const BOT_TOKEN = (
+  process.env.DISCORD_TOKEN ||
+  process.env.TOKEN ||
+  process.env.BOT_TOKEN ||
+  process.env.DISCORD_BOT_TOKEN ||
+  ''
+)
+  .trim()
+  .replace(/^["']|["']$/g, '');
+
+if (!BOT_TOKEN) {
+  console.error('لم يتم العثور على التوكن في المتغيرات البيئية. أضف DISCORD_TOKEN في إعدادات الاستضافة.');
+  process.exit(1);
+}
+
+client.login(BOT_TOKEN);
