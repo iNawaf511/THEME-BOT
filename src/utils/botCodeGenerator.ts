@@ -151,6 +151,9 @@ import {
   MediaGalleryBuilder,
   MediaGalleryItemBuilder,
   MessageFlags,
+  REST,
+  Routes,
+  SlashCommandBuilder,
   TextDisplayBuilder,
 } from 'discord.js';
 import { createCanvas, ImageData, loadImage } from '@napi-rs/canvas';
@@ -562,8 +565,43 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
-client.once('ready', () => {
+client.once('ready', async () => {
   console.log(\`تم تشغيل \${config.botName} بنجاح: \${client.user.tag}\`);
+
+  // تسجيل الأمر تلقائياً عند التشغيل ليعمل فوراً على أي استضافة تشغّل npm start فقط
+  const clientId = process.env.CLIENT_ID || client.user.id;
+  try {
+    const command = new SlashCommandBuilder()
+      .setName(config.slashCommand)
+      .setDescription('تعبئة قالب برق بالصورة أو البنر وإرساله كإمبد بزر تحميل واحد (يدعم GIF)')
+      .addAttachmentOption((opt) =>
+        opt
+          .setName('الصورة')
+          .setDescription('الصورة الرمزية (تُسمى تلقائياً بروفايل برق — تدعم GIF)')
+          .setRequired(false)
+      )
+      .addAttachmentOption((opt) =>
+        opt
+          .setName('البنر')
+          .setDescription('صورة البنر العرضية (تُسمى تلقائياً بنر برق — تدعم GIF)')
+          .setRequired(false)
+      );
+
+    const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+    if (process.env.GUILD_ID) {
+      await rest.put(
+        Routes.applicationGuildCommands(clientId, process.env.GUILD_ID),
+        { body: [command.toJSON()] }
+      );
+    } else {
+      await rest.put(Routes.applicationCommands(clientId), {
+        body: [command.toJSON()],
+      });
+    }
+    console.log(\`تم تفعيل الأمر /\${config.slashCommand} تلقائياً.\`);
+  } catch (err) {
+    console.error('تنبيه أثناء تسجيل الأمر التلقائي:', err.message);
+  }
 });
 
 client.on('interactionCreate', async (interaction) => {

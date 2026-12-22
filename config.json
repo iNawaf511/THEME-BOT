@@ -1,0 +1,46 @@
+{
+  "botName": "برق",
+  "slashCommand": "برق",
+  "embed": {
+    "title": "",
+    "footer": "",
+    "color": "#2B2D31"
+  },
+  "button": {
+    "label": "تحميل الصور"
+  },
+  "naming": {
+    "bannerPrefix": "بنر برق",
+    "avatarPrefix": "بروفايل برق"
+  },
+  "gif": {
+    "maxWidth": 624,
+    "maxFrames": 55
+  },
+  "template": {
+    "path": "./public/assets/brq-template-overlay.png",
+    "width": 1248,
+    "height": 831,
+    "layerOrder": "below",
+    "bannerSlot": {
+      "x": 0,
+      "y": 0,
+      "width": 1248,
+      "height": 472,
+      "radius": 0,
+      "shape": "rect",
+      "borderWidth": 0,
+      "borderColor": "#000000"
+    },
+    "avatarSlot": {
+      "x": 63,
+      "y": 283,
+      "width": 318,
+      "height": 318,
+      "radius": 159,
+      "shape": "circle",
+      "borderWidth": 0,
+      "borderColor": "#000000"
+    }
+  }
+}
