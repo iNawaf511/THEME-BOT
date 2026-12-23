@@ -900,41 +900,66 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
+function buildSlashCommandJson() {
+  return new SlashCommandBuilder()
+    .setName(config.slashCommand)
+    .setDescription('تعبئة قالب برق بالافاتار أو البنر وإرساله كإمبد مع زر تحميل ومعاينة (يدعم GIF)')
+    .addAttachmentOption((opt) =>
+      opt
+        .setName('الصورة')
+        .setDescription('صورة الافاتار (تُسمى تلقائياً افاتار برق — تدعم GIF)')
+        .setRequired(false)
+    )
+    .addAttachmentOption((opt) =>
+      opt
+        .setName('البنر')
+        .setDescription('صورة البنر العرضية (تُسمى تلقائياً بنر برق — تدعم GIF)')
+        .setRequired(false)
+    )
+    .toJSON();
+}
+
+async function syncSlashCommands() {
+  const clientId = client.application?.id || client.user.id;
+  const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
+  const cmdBody = [buildSlashCommandJson()];
+
+  // مسح الأوامر العالمية القديمة (مثل /برق) لتجنب التكرار أو الأوامر المعلّقة
+  await rest.put(Routes.applicationCommands(clientId), { body: [] }).catch(() => {});
+
+  // تسجيل الأمر /avt فوراً في كل سيرفر موجود فيه البوت (يظهر خلال ثانية بدون انتظار كاش ديسكورد)
+  const guildIds = new Set(client.guilds.cache.keys());
+  if (process.env.GUILD_ID) guildIds.add(process.env.GUILD_ID.trim());
+
+  if (guildIds.size > 0) {
+    for (const guildId of guildIds) {
+      await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: cmdBody });
+    }
+    console.log(`تم تفعيل الأمر /${config.slashCommand} فوراً في ${guildIds.size} سيرفر.`);
+  } else {
+    await rest.put(Routes.applicationCommands(clientId), { body: cmdBody });
+    console.log(`تم تفعيل الأمر /${config.slashCommand} عالمياً.`);
+  }
+}
+
 client.once('clientReady', async () => {
   console.log(`تم تشغيل ${config.botName} بنجاح: ${client.user.tag}`);
-
-  const clientId = client.application?.id || client.user.id;
   try {
-    const command = new SlashCommandBuilder()
-      .setName(config.slashCommand)
-      .setDescription('تعبئة قالب برق بالافاتار أو البنر وإرساله كإمبد مع زر تحميل ومعاينة (يدعم GIF)')
-      .addAttachmentOption((opt) =>
-        opt
-          .setName('الصورة')
-          .setDescription('صورة الافاتار (تُسمى تلقائياً افاتار برق — تدعم GIF)')
-          .setRequired(false)
-      )
-      .addAttachmentOption((opt) =>
-        opt
-          .setName('البنر')
-          .setDescription('صورة البنر العرضية (تُسمى تلقائياً بنر برق — تدعم GIF)')
-          .setRequired(false)
-      );
-
-    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
-    if (process.env.GUILD_ID) {
-      await rest.put(
-        Routes.applicationGuildCommands(clientId, process.env.GUILD_ID),
-        { body: [command.toJSON()] }
-      );
-    } else {
-      await rest.put(Routes.applicationCommands(clientId), {
-        body: [command.toJSON()],
-      });
-    }
-    console.log(`تم تفعيل الأمر /${config.slashCommand} تلقائياً.`);
+    await syncSlashCommands();
   } catch (err) {
     console.error('تنبيه أثناء تسجيل الأمر التلقائي:', err.message);
+  }
+});
+
+client.on('guildCreate', async (guild) => {
+  try {
+    const clientId = client.application?.id || client.user.id;
+    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
+    await rest.put(Routes.applicationGuildCommands(clientId, guild.id), {
+      body: [buildSlashCommandJson()],
+    });
+  } catch (err) {
+    console.error('تنبيه أثناء تسجيل الأمر في السيرفر الجديد:', err.message);
   }
 });
 
@@ -957,7 +982,8 @@ client.on('interactionCreate', async (interaction) => {
         avatarAtt,
         executorId: interaction.user.id,
       });
-      await interaction.channel.send(payload);
+      const channel = interaction.channel || (await client.channels.fetch(interaction.channelId));
+      await channel.send(payload);
       await interaction.deleteReply().catch(() => {});
       return;
     }
@@ -1009,10 +1035,16 @@ client.on('interactionCreate', async (interaction) => {
     }
   } catch (err) {
     console.error('خطأ في البوت:', err);
-    if (interaction.isRepliable() && !interaction.replied) {
-      await interaction
-        .reply({ content: 'حدث خطأ أثناء المعالجة.', flags: MessageFlags.Ephemeral })
-        .catch(() => {});
+    if (interaction.isRepliable()) {
+      if (interaction.deferred && !interaction.replied) {
+        await interaction
+          .editReply({ content: `حدث خطأ أثناء المعالجة: ${err.message}` })
+          .catch(() => {});
+      } else if (!interaction.replied) {
+        await interaction
+          .reply({ content: 'حدث خطأ أثناء المعالجة.', flags: MessageFlags.Ephemeral })
+          .catch(() => {});
+      }
     }
   }
 });
