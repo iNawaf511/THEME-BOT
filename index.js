@@ -900,10 +900,10 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
-client.once('ready', async () => {
+client.once('clientReady', async () => {
   console.log(`تم تشغيل ${config.botName} بنجاح: ${client.user.tag}`);
 
-  const clientId = process.env.CLIENT_ID || client.user.id;
+  const clientId = client.application?.id || client.user.id;
   try {
     const command = new SlashCommandBuilder()
       .setName(config.slashCommand)
