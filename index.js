@@ -88,13 +88,13 @@ function isJpegBuffer(buf) {
   return buf && buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8;
 }
 
-async function fetchBuffer(url) {
-  const res = await fetch(url);
+async function fetchBuffer(url, timeoutMs = 15000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`تعذر تحميل الصورة: ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }
 
-function buildDiscordPngProxyUrl(url) {
+function buildDiscordPngProxyUrl(url, maxDim = null) {
   if (!url) return null;
   try {
     const u = new URL(url);
@@ -102,16 +102,15 @@ function buildDiscordPngProxyUrl(url) {
       u.hostname = 'media.discordapp.net';
     }
     u.searchParams.set('format', 'png');
+    if (maxDim) {
+      u.searchParams.set('width', String(maxDim));
+    }
     return u.toString();
   } catch {
     return null;
   }
 }
 
-/**
- * فك تشفير أي صورة (PNG / JPEG / GIF / WebP عبر تحويل ديسكورد الفوري إلى PNG)
- * إلى مصفوفة RGBA خفيفة بدون أي مكتبات أصلية ثقيلة.
- */
 async function decodeImageBuffer(buffer, proxyUrl = null) {
   if (isPngBuffer(buffer)) {
     const decoded = PNG.sync.read(buffer);
@@ -122,8 +121,8 @@ async function decodeImageBuffer(buffer, proxyUrl = null) {
     const decoded = jpeg.decode(buffer, {
       useTArray: true,
       formatAsRGBA: true,
-      maxMemoryUsageInMB: 128,
-      maxResolutionInMP: 40,
+      maxMemoryUsageInMB: 96,
+      maxResolutionInMP: 25,
     });
     return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
   }
@@ -135,10 +134,10 @@ async function decodeImageBuffer(buffer, proxyUrl = null) {
     return { width: reader.width, height: reader.height, data };
   }
 
-  // صور WebP أو الصيغ الأخرى: جلبها بصيغة PNG مباشرة من خادم ديسكورد
+  // WebP أو الصيغ الأخرى: تحويل فوري إلى PNG عبر خادم ديسكورد
   const pngProxy = buildDiscordPngProxyUrl(proxyUrl);
   if (pngProxy) {
-    const pngBuf = await fetchBuffer(pngProxy);
+    const pngBuf = await fetchBuffer(pngProxy, 15000);
     if (isPngBuffer(pngBuf)) {
       const decoded = PNG.sync.read(pngBuf);
       return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
@@ -148,18 +147,20 @@ async function decodeImageBuffer(buffer, proxyUrl = null) {
   throw new Error('صيغة الصورة غير مدعومة، يُرجى رفع PNG أو JPG أو GIF.');
 }
 
-function encodePngBuffer(img) {
+function encodePngBuffer(img, fast = true) {
   return PNG.sync.write(
     {
       width: img.width,
       height: img.height,
       data: Buffer.from(img.data.buffer, img.data.byteOffset, img.data.byteLength),
     },
-    { colorType: 6, filterType: 4 }
+    fast
+      ? { colorType: 2, filterType: 1, deflateLevel: 2 }
+      : { colorType: 6, filterType: 1, deflateLevel: 3 }
   );
 }
 
-function encodeJpegBuffer(img, quality = 96) {
+function encodeJpegBuffer(img, quality = 95) {
   const encoded = jpeg.encode(
     {
       width: img.width,
@@ -211,16 +212,13 @@ function resizeImageBilinear(src, outW, outH) {
       const i11 = (row1 + x1) << 2;
       const di = (dstRow + x) << 2;
 
-      out[di] = Math.round(sData[i00] * w00 + sData[i10] * w10 + sData[i01] * w01 + sData[i11] * w11);
-      out[di + 1] = Math.round(
-        sData[i00 + 1] * w00 + sData[i10 + 1] * w10 + sData[i01 + 1] * w01 + sData[i11 + 1] * w11
-      );
-      out[di + 2] = Math.round(
-        sData[i00 + 2] * w00 + sData[i10 + 2] * w10 + sData[i01 + 2] * w01 + sData[i11 + 2] * w11
-      );
-      out[di + 3] = Math.round(
-        sData[i00 + 3] * w00 + sData[i10 + 3] * w10 + sData[i01 + 3] * w01 + sData[i11 + 3] * w11
-      );
+      out[di] = (sData[i00] * w00 + sData[i10] * w10 + sData[i01] * w01 + sData[i11] * w11 + 0.5) | 0;
+      out[di + 1] =
+        (sData[i00 + 1] * w00 + sData[i10 + 1] * w10 + sData[i01 + 1] * w01 + sData[i11 + 1] * w11 + 0.5) | 0;
+      out[di + 2] =
+        (sData[i00 + 2] * w00 + sData[i10 + 2] * w10 + sData[i01 + 2] * w01 + sData[i11 + 2] * w11 + 0.5) | 0;
+      out[di + 3] =
+        (sData[i00 + 3] * w00 + sData[i10 + 3] * w10 + sData[i01 + 3] * w01 + sData[i11 + 3] * w11 + 0.5) | 0;
     }
   }
 
@@ -240,10 +238,12 @@ function slotCoverage(px, py, sx, sy, sw, sh, radius, shape) {
     const r = Math.min(sw, sh) / 2;
     const dx = px + 0.5 - cx;
     const dy = py + 0.5 - cy;
-    const dist = Math.sqrt(dx * dx + dy * dy);
-    if (dist <= r - 0.5) return 1;
-    if (dist >= r + 0.5) return 0;
-    return r + 0.5 - dist;
+    const distSq = dx * dx + dy * dy;
+    const rInner = r - 0.5;
+    if (distSq <= rInner * rInner) return 1;
+    const rOuter = r + 0.5;
+    if (distSq >= rOuter * rOuter) return 0;
+    return rOuter - Math.sqrt(distSq);
   }
 
   if (radius <= 0) return 1;
@@ -301,9 +301,9 @@ function drawSlotBackdrop(dst, outW, outH, slot, bgHex, scale = 1) {
         dst[di + 3] = 255;
       } else {
         const inv = 1 - cov;
-        dst[di] = Math.round(br * cov + dst[di] * inv);
-        dst[di + 1] = Math.round(bg * cov + dst[di + 1] * inv);
-        dst[di + 2] = Math.round(bb * cov + dst[di + 2] * inv);
+        dst[di] = (br * cov + dst[di] * inv + 0.5) | 0;
+        dst[di + 1] = (bg * cov + dst[di + 1] * inv + 0.5) | 0;
+        dst[di + 2] = (bb * cov + dst[di + 2] * inv + 0.5) | 0;
         dst[di + 3] = 255;
       }
     }
@@ -385,15 +385,15 @@ function drawSlotImage(dst, outW, outH, img, slot, scale = 1) {
 
       const di = (dRow + x) << 2;
       if (alpha >= 0.999) {
-        dst[di] = Math.round(r);
-        dst[di + 1] = Math.round(g);
-        dst[di + 2] = Math.round(b);
+        dst[di] = (r + 0.5) | 0;
+        dst[di + 1] = (g + 0.5) | 0;
+        dst[di + 2] = (b + 0.5) | 0;
         dst[di + 3] = 255;
       } else {
         const inv = 1 - alpha;
-        dst[di] = Math.round(r * alpha + dst[di] * inv);
-        dst[di + 1] = Math.round(g * alpha + dst[di + 1] * inv);
-        dst[di + 2] = Math.round(b * alpha + dst[di + 2] * inv);
+        dst[di] = (r * alpha + dst[di] * inv + 0.5) | 0;
+        dst[di + 1] = (g * alpha + dst[di + 1] * inv + 0.5) | 0;
+        dst[di + 2] = (b * alpha + dst[di + 2] * inv + 0.5) | 0;
         dst[di + 3] = 255;
       }
     }
@@ -414,9 +414,9 @@ function blendOverlayOver(dst, overlay) {
     } else {
       const a = oa / 255;
       const inv = 1 - a;
-      dst[i] = Math.round(oData[i] * a + dst[i] * inv);
-      dst[i + 1] = Math.round(oData[i + 1] * a + dst[i + 1] * inv);
-      dst[i + 2] = Math.round(oData[i + 2] * a + dst[i + 2] * inv);
+      dst[i] = (oData[i] * a + dst[i] * inv + 0.5) | 0;
+      dst[i + 1] = (oData[i + 1] * a + dst[i + 1] * inv + 0.5) | 0;
+      dst[i + 2] = (oData[i + 2] * a + dst[i + 2] * inv + 0.5) | 0;
       dst[i + 3] = 255;
     }
   }
@@ -441,7 +441,7 @@ function compositeSingleFrame(outW, outH, scaledTpl, bannerImg, avatarImg, scale
   return { width: outW, height: outH, data: dst };
 }
 
-function decodeGifFrames(buffer, maxFrames = 55) {
+function decodeGifFrames(buffer, maxFrames = 28) {
   const reader = new GifReader(new Uint8Array(buffer));
   const w = reader.width;
   const h = reader.height;
@@ -514,30 +514,48 @@ function pickFrameAt(decoded, elapsedMs) {
 }
 
 /**
- * ترقية تلقائية لأي صورة ثابتة إلى أعلى جودة Super HD
- * بمحرك RGBA خفيف بدون أي مكتبات أصلية ثقيلة ودون تقليل دقة الصور العالية أصلاً.
+ * تجهيز الصورة بجودة Super HD سريعة وخفيفة على الذاكرة:
+ * - إذا كانت الصورة المرفوعة عالية الدقة أصلاً (HD/2K/4K): نحتفظ بالملف الأصلي كما هو بدون إعادة ضغط
+ *   (صفر فقدان جودة + استجابة فورية + استهلاك RAM منخفض جداً).
+ * - إذا كانت الصورة صغيرة/منخفضة الدقة: نرقّيها تلقائياً حتى 2x مع تحسين الحدة والوضوح.
  */
-async function enhanceToSuperHD(buffer, role, proxyUrl = null) {
-  const decoded = await decodeImageBuffer(buffer, proxyUrl);
+async function prepareStaticImage(rawBuffer, rawExt, role, proxyUrl = null) {
+  const decoded = await decodeImageBuffer(rawBuffer, proxyUrl);
   const srcW = decoded.width || 1024;
   const srcH = decoded.height || 1024;
 
-  const targetMinLong = role === 'banner' ? 1920 : 1024;
+  const minHdThreshold = role === 'banner' ? 1200 : 720;
   const currentLong = Math.max(srcW, srcH);
 
-  let scale = 1;
-  if (currentLong < targetMinLong) {
-    scale = Math.min(2, targetMinLong / Math.max(1, currentLong));
+  // تقليص نسخة المعاينة فقط إذا كانت الصورة ضخمة جداً لتوفير الذاكرة أثناء دمج القالب
+  const maxPreviewDim = role === 'banner' ? 1400 : 640;
+  let previewImg = decoded;
+  if (currentLong > maxPreviewDim) {
+    const r = maxPreviewDim / currentLong;
+    previewImg = resizeImageBilinear(
+      decoded,
+      Math.max(1, Math.round(srcW * r)),
+      Math.max(1, Math.round(srcH * r))
+    );
   }
 
+  // الصور العالية الدقة أصلاً (PNG أو JPG): نحتفظ بملفها الأصلي الكامل 100% بدون أي بطء أو تضخيم للحجم
+  if (currentLong >= minHdThreshold && (isPngBuffer(rawBuffer) || isJpegBuffer(rawBuffer))) {
+    const finalExt = isPngBuffer(rawBuffer) ? 'png' : 'jpg';
+    return { buffer: rawBuffer, ext: finalExt, img: previewImg };
+  }
+
+  // الصور الصغيرة: ترقية تلقائية Super HD (حتى 2x) + تحسين حدة
+  const targetLong = role === 'banner' ? 1600 : 960;
+  const scale = currentLong < targetLong ? Math.min(2, targetLong / Math.max(1, currentLong)) : 1;
   const outW = Math.max(1, Math.round(srcW * scale));
   const outH = Math.max(1, Math.round(srcH * scale));
 
   const resized = scale > 1 ? resizeImageBilinear(decoded, outW, outH) : decoded;
   const src = new Uint8Array(resized.data);
   const dst = resized.data;
-  const amount = 0.34;
-  const contrast = 1.035;
+  const amount = 0.32;
+  const contrast = 1.03;
 
   for (let y = 1; y < outH - 1; y++) {
     const row = y * outW;
@@ -553,17 +571,17 @@ async function enhanceToSuperHD(buffer, role, proxyUrl = null) {
           (src[i + c] * 4 + src[top + c] + src[bot + c] + src[lft + c] + src[rgt + c]) * 0.125;
         let v = src[i + c] + (src[i + c] - blur) * amount;
         v = (v - 128) * contrast + 128;
-        dst[i + c] = v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+        dst[i + c] = v < 0 ? 0 : v > 255 ? 255 : (v + 0.5) | 0;
       }
     }
   }
 
-  const pngBuffer = encodePngBuffer(resized);
-  if (pngBuffer.length <= 9_500_000) {
+  const pngBuffer = encodePngBuffer(resized, false);
+  if (pngBuffer.length <= 4_500_000) {
     return { buffer: pngBuffer, ext: 'png', img: resized };
   }
 
-  const jpgBuffer = encodeJpegBuffer(resized, 96);
+  const jpgBuffer = encodeJpegBuffer(resized, 95);
   return { buffer: jpgBuffer, ext: 'jpg', img: resized };
 }
 
@@ -587,10 +605,6 @@ function crc32Buffer(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/**
- * إنشاء ملف ZIP قياسي يدعم الأسماء العربية UTF-8 بدون فقدان جودة (STORE)
- * وبدون أي مكتبة إضافية لضمان حجم خفيف على الاستضافة.
- */
 function createUtf8ZipBuffer(entries) {
   const localParts = [];
   const centralParts = [];
@@ -677,10 +691,6 @@ function decodePermanentToken(token) {
   return null;
 }
 
-/**
- * رفع الملف بجودته الأصلية (Lossless) على استضافة روابط دائمة
- * حتى يعمل زر التحميل دائماً حتى لو أُعيد تشغيل البوت أو كان البوت طافياً تماماً.
- */
 async function uploadPermanentFile(buffer, filename, mimeType) {
   try {
     const form = new FormData();
@@ -689,14 +699,14 @@ async function uploadPermanentFile(buffer, filename, mimeType) {
     const res = await fetch('https://catbox.moe/user/api.php', {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(12000),
     });
     if (res.ok) {
       const url = (await res.text()).trim();
       if (url.startsWith('https://')) return url;
     }
   } catch (err) {
-    console.warn('تعذر الرفع على catbox، جاري التجربة على البديل:', err.message);
+    console.warn('تعذر الرفع على catbox:', err.message);
   }
 
   try {
@@ -705,7 +715,7 @@ async function uploadPermanentFile(buffer, filename, mimeType) {
     const res = await fetch('https://pomf2.lain.la/upload.php', {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(10000),
     });
     if (res.ok) {
       const json = await res.json();
@@ -713,7 +723,7 @@ async function uploadPermanentFile(buffer, filename, mimeType) {
       if (typeof url === 'string' && url.startsWith('https://')) return url;
     }
   } catch (err) {
-    console.warn('تعذر الرفع على البديل:', err.message);
+    console.warn('تعذر الرفع على pomf2:', err.message);
   }
 
   return null;
@@ -727,7 +737,60 @@ async function getTemplateImage() {
   return cachedTemplateImg;
 }
 
-async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
+function buildComponents({ previewUrl, executorId, postId, permanentZipUrl = null }) {
+  const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
+  const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
+
+  const container = new ContainerBuilder().setAccentColor(accentInt);
+
+  if (config.embed.title) {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`### ${config.embed.title}`)
+    );
+  }
+
+  container.addMediaGalleryComponents(
+    new MediaGalleryBuilder().addItems(
+      new MediaGalleryItemBuilder().setURL(previewUrl)
+    )
+  );
+
+  const subtextLine = config.embed.footer
+    ? `-# <@${executorId}> · ${config.embed.footer}`
+    : `-# <@${executorId}>`;
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(subtextLine)
+  );
+
+  const downloadEmoji = config.button?.downloadEmoji || '💾';
+  const previewLabel = config.button?.previewLabel || 'معاينة';
+
+  const downloadButton = permanentZipUrl
+    ? new ButtonBuilder()
+        .setEmoji(downloadEmoji)
+        .setStyle(ButtonStyle.Link)
+        .setURL(permanentZipUrl)
+    : new ButtonBuilder()
+        .setCustomId(`barq_dl:${postId}`)
+        .setEmoji(downloadEmoji)
+        .setStyle(ButtonStyle.Secondary);
+
+  const packToken = encodePermanentToken(permanentZipUrl);
+  const candidatePreviewId = packToken ? `barq_pv:${postId}|${packToken}` : `barq_pv:${postId}`;
+  const previewCustomId = candidatePreviewId.length <= 100 ? candidatePreviewId : `barq_pv:${postId}`;
+
+  const previewButton = new ButtonBuilder()
+    .setCustomId(previewCustomId)
+    .setLabel(previewLabel)
+    .setStyle(ButtonStyle.Secondary);
+
+  const row = new ActionRowBuilder().addComponents(downloadButton, previewButton);
+  return [container, row];
+}
+
+async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
+  const startedAt = Date.now();
   const postId = crypto.randomBytes(6).toString('hex');
   const postFolder = path.join(UPLOADS_DIR, postId);
   fs.mkdirSync(postFolder, { recursive: true });
@@ -743,12 +806,12 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const animated = isGifBuffer(rawBuffer, rawExt);
     const result = animated
       ? { buffer: rawBuffer, ext: 'gif', img: null }
-      : await enhanceToSuperHD(rawBuffer, 'banner', bannerAtt.proxyURL || bannerAtt.url);
+      : await prepareStaticImage(rawBuffer, rawExt, 'banner', bannerAtt.proxyURL || bannerAtt.url);
     const renamedName = `${config.naming.bannerPrefix}.${result.ext}`;
     const localFile = path.join(postFolder, `banner.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'banner', renamedName, localFile });
-    rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
+    rawEntries.push({ name: renamedName, data: result.buffer });
     bannerData = { buffer: result.buffer, animated, img: result.img };
   }
 
@@ -758,22 +821,16 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const animated = isGifBuffer(rawBuffer, rawExt);
     const result = animated
       ? { buffer: rawBuffer, ext: 'gif', img: null }
-      : await enhanceToSuperHD(rawBuffer, 'avatar', avatarAtt.proxyURL || avatarAtt.url);
+      : await prepareStaticImage(rawBuffer, rawExt, 'avatar', avatarAtt.proxyURL || avatarAtt.url);
     const renamedName = `${config.naming.avatarPrefix}.${result.ext}`;
     const localFile = path.join(postFolder, `avatar.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'avatar', renamedName, localFile });
-    rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
+    rawEntries.push({ name: renamedName, data: result.buffer });
     avatarData = { buffer: result.buffer, animated, img: result.img };
   }
 
   savePostRecord(postId, savedFiles);
-
-  let permanentZipUrl = null;
-  if (rawEntries.length > 0) {
-    const zipBuffer = createUtf8ZipBuffer(rawEntries);
-    permanentZipUrl = await uploadPermanentFile(zipBuffer, 'barq-pack.zip', 'application/zip');
-  }
 
   const tplImg = await getTemplateImage();
   const hasAnimatedGif = Boolean(bannerData?.animated || avatarData?.animated);
@@ -782,8 +839,8 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
   let previewFilename;
 
   if (hasAnimatedGif) {
-    const maxW = config.gif?.maxWidth || 624;
-    const maxFrames = config.gif?.maxFrames || 55;
+    const maxW = config.gif?.maxWidth || 480;
+    const maxFrames = config.gif?.maxFrames || 28;
     const scale = config.template.width > maxW ? maxW / config.template.width : 1;
     const outW = Math.round(config.template.width * scale);
     const outH = Math.round(config.template.height * scale);
@@ -798,7 +855,8 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const gif = GIFEncoder();
 
     let elapsed = 0;
-    for (const frame of driver.frames) {
+    for (let fi = 0; fi < driver.frames.length; fi++) {
+      const frame = driver.frames[fi];
       const bDraw = bannerGif ? pickFrameAt(bannerGif, elapsed) : bannerStatic;
       const aDraw = avatarGif ? pickFrameAt(avatarGif, elapsed) : avatarStatic;
       const composited = compositeSingleFrame(outW, outH, scaledTpl, bDraw, aDraw, scale);
@@ -807,6 +865,10 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
       const index = applyPalette(composited.data, palette);
       gif.writeFrame(index, outW, outH, { palette, delay: frame.delayMs, repeat: 0 });
       elapsed += frame.delayMs;
+
+      if (fi % 4 === 3) {
+        await new Promise((r) => setImmediate(r));
+      }
     }
 
     gif.finish();
@@ -829,7 +891,7 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
       1
     );
 
-    previewBuffer = encodePngBuffer(composited);
+    previewBuffer = encodePngBuffer(composited, true);
     previewFilename = 'barq-preview.png';
   }
 
@@ -837,63 +899,20 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     name: previewFilename,
   });
 
-  const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
-  const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
-
-  const container = new ContainerBuilder().setAccentColor(accentInt);
-
-  if (config.embed.title) {
-    container.addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(`### ${config.embed.title}`)
-    );
-  }
-
-  container.addMediaGalleryComponents(
-    new MediaGalleryBuilder().addItems(
-      new MediaGalleryItemBuilder().setURL(`attachment://${previewFilename}`)
-    )
-  );
-
-  const subtextLine = config.embed.footer
-    ? `-# <@${executorId}> · ${config.embed.footer}`
-    : `-# <@${executorId}>`;
-
-  container.addTextDisplayComponents(
-    new TextDisplayBuilder().setContent(subtextLine)
-  );
-
-  const downloadEmoji = config.button?.downloadEmoji || '💾';
-  const previewLabel = config.button?.previewLabel || 'معاينة';
-
-  // زر 1: رمز فقط (💾) للتحميل المباشر على الجهاز — يعمل دائماً حتى لو البوت طافي
-  const downloadButton = permanentZipUrl
-    ? new ButtonBuilder()
-        .setEmoji(downloadEmoji)
-        .setStyle(ButtonStyle.Link)
-        .setURL(permanentZipUrl)
-    : new ButtonBuilder()
-        .setCustomId(`barq_dl:${postId}`)
-        .setEmoji(downloadEmoji)
-        .setStyle(ButtonStyle.Secondary);
-
-  // زر 2: «معاينة» لإظهار الرسالة الزرقاء الخاصة داخل ديسكورد (يستمر بالعمل حتى بعد ريستارت البوت)
-  const packToken = encodePermanentToken(permanentZipUrl);
-  const candidatePreviewId = packToken ? `barq_pv:${postId}|${packToken}` : `barq_pv:${postId}`;
-  const previewCustomId = candidatePreviewId.length <= 100 ? candidatePreviewId : `barq_pv:${postId}`;
-
-  const previewButton = new ButtonBuilder()
-    .setCustomId(previewCustomId)
-    .setLabel(previewLabel)
-    .setStyle(ButtonStyle.Secondary);
-
-  const row = new ActionRowBuilder().addComponents(downloadButton, previewButton);
-
-  return {
+  const payload = {
     flags: MessageFlags.IsComponentsV2,
-    components: [container, row],
+    components: buildComponents({
+      previewUrl: `attachment://${previewFilename}`,
+      executorId,
+      postId,
+      permanentZipUrl: null,
+    }),
     files: [previewAttachment],
     allowedMentions: { parse: [] },
   };
+
+  console.log(`[avt] تم تجهيز القالب خلال ${Date.now() - startedAt}ms`);
+  return { payload, postId, previewFilename, executorId, rawEntries };
 }
 
 const client = new Client({
@@ -924,10 +943,8 @@ async function syncSlashCommands() {
   const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
   const cmdBody = [buildSlashCommandJson()];
 
-  // مسح الأوامر العالمية القديمة (مثل /برق) لتجنب التكرار أو الأوامر المعلّقة
   await rest.put(Routes.applicationCommands(clientId), { body: [] }).catch(() => {});
 
-  // تسجيل الأمر /avt فوراً في كل سيرفر موجود فيه البوت (يظهر خلال ثانية بدون انتظار كاش ديسكورد)
   const guildIds = new Set(client.guilds.cache.keys());
   if (process.env.GUILD_ID) guildIds.add(process.env.GUILD_ID.trim());
 
@@ -976,15 +993,47 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
 
+      console.log(`[avt] استلام أمر من ${interaction.user.tag}`);
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const payload = await buildEmbedPayload({
+
+      const job = await buildEmbedJob({
         bannerAtt,
         avatarAtt,
         executorId: interaction.user.id,
       });
+
       const channel = interaction.channel || (await client.channels.fetch(interaction.channelId));
-      await channel.send(payload);
+      const sentMsg = await channel.send(job.payload);
       await interaction.deleteReply().catch(() => {});
+
+      // رفع ملف ZIP للرابط الدائم بالخلفية بدون تعطيل رد الأمر، ثم ترقية الزر تلقائياً
+      if (job.rawEntries.length > 0) {
+        (async () => {
+          try {
+            const zipBuffer = createUtf8ZipBuffer(job.rawEntries);
+            const permanentZipUrl = await uploadPermanentFile(
+              zipBuffer,
+              'barq-pack.zip',
+              'application/zip'
+            );
+            if (!permanentZipUrl) return;
+
+            await sentMsg.edit({
+              flags: MessageFlags.IsComponentsV2,
+              components: buildComponents({
+                previewUrl: `attachment://${job.previewFilename}`,
+                executorId: job.executorId,
+                postId: job.postId,
+                permanentZipUrl,
+              }),
+              allowedMentions: { parse: [] },
+            });
+            console.log(`[avt] تم ترقية زر التحميل الدائم بنجاح (${job.postId})`);
+          } catch (bgErr) {
+            console.warn('[avt] تعذر ترقية الرابط الدائم بالخلفية:', bgErr.message);
+          }
+        })();
+      }
       return;
     }
 
@@ -1015,7 +1064,7 @@ client.on('interactionCreate', async (interaction) => {
       const fallbackZipUrl = decodePermanentToken(packToken);
       if (fallbackZipUrl) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        const zipBuf = await fetchBuffer(fallbackZipUrl);
+        const zipBuf = await fetchBuffer(fallbackZipUrl, 15000);
         const extracted = extractUtf8ZipBuffer(zipBuf);
         if (extracted.length > 0) {
           const restoredAttachments = extracted.map(

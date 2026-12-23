@@ -15,8 +15,8 @@
     "avatarPrefix": "افاتار برق"
   },
   "gif": {
-    "maxWidth": 624,
-    "maxFrames": 55
+    "maxWidth": 480,
+    "maxFrames": 28
   },
   "template": {
     "path": "./public/assets/brq-template-overlay.png",
