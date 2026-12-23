@@ -19,27 +19,28 @@ import {
   SlashCommandBuilder,
   TextDisplayBuilder,
 } from 'discord.js';
-import { createCanvas, ImageData, loadImage } from '@napi-rs/canvas';
-import omggifPkg from 'omggif';
+import pngjsPkg from 'pngjs';
+import jpeg from 'jpeg-js';
 import gifencPkg from 'gifenc';
+import omggifPkg from 'omggif';
 
-const { GifReader } = omggifPkg;
+const { PNG } = pngjsPkg;
 const { GIFEncoder, applyPalette, quantize } = gifencPkg;
+const { GifReader } = omggifPkg;
 
 const config = JSON.parse(fs.readFileSync('./config.json', 'utf8'));
-
 const DATA_DIR = path.resolve('./data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-const DB_FILE = path.join(DATA_DIR, 'posts.json');
+const POSTS_DB_PATH = path.join(DATA_DIR, 'posts.json');
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-if (!fs.existsSync(DB_FILE)) {
-  fs.writeFileSync(DB_FILE, JSON.stringify({}, null, 2));
+if (!fs.existsSync(POSTS_DB_PATH)) {
+  fs.writeFileSync(POSTS_DB_PATH, JSON.stringify({}, null, 2));
 }
 
 function readPostsDb() {
   try {
-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    return JSON.parse(fs.readFileSync(POSTS_DB_PATH, 'utf8'));
   } catch {
     return {};
   }
@@ -47,84 +48,274 @@ function readPostsDb() {
 
 function savePostRecord(postId, files) {
   const db = readPostsDb();
-  db[postId] = { createdAt: new Date().toISOString(), files };
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  db[postId] = { createdAt: Date.now(), files };
+  fs.writeFileSync(POSTS_DB_PATH, JSON.stringify(db, null, 2));
 }
 
-function getExtension(filename = '', contentType = '') {
+function getExtension(filename, contentType = '') {
   if (contentType.includes('gif')) return 'gif';
-  const clean = filename.split('?')[0];
-  const ext = path.extname(clean).replace('.', '').toLowerCase();
-  if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) {
-    return ext === 'jpeg' ? 'jpg' : ext;
+  const dot = filename.lastIndexOf('.');
+  if (dot !== -1) {
+    const ext = filename.slice(dot + 1).toLowerCase();
+    if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) {
+      return ext === 'jpeg' ? 'jpg' : ext;
+    }
   }
+  if (contentType.includes('jpeg')) return 'jpg';
+  if (contentType.includes('webp')) return 'webp';
   return 'png';
 }
 
 function isGifBuffer(buffer, ext) {
   if (ext === 'gif') return true;
-  if (buffer.length < 4) return false;
-  return buffer.subarray(0, 4).toString('ascii') === 'GIF8';
+  if (!buffer || buffer.length < 6) return false;
+  const header = buffer.subarray(0, 6).toString('ascii');
+  return header === 'GIF87a' || header === 'GIF89a';
 }
 
-function drawRoundedPath(ctx, x, y, w, h, r) {
-  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
-  ctx.beginPath();
-  ctx.moveTo(x + radius, y);
-  ctx.arcTo(x + w, y, x + w, y + h, radius);
-  ctx.arcTo(x + w, y + h, x, y + h, radius);
-  ctx.arcTo(x, y + h, x, y, radius);
-  ctx.arcTo(x, y, x + w, y, radius);
-  ctx.closePath();
+function isPngBuffer(buf) {
+  return (
+    buf &&
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  );
 }
 
-function drawSlotBackdrop(ctx, slot, color, scale = 1) {
-  const sx = slot.x * scale;
-  const sy = slot.y * scale;
-  const sw = slot.width * scale;
-  const sh = slot.height * scale;
-  const sr = slot.radius * scale;
-  ctx.save();
-  ctx.beginPath();
-  if (slot.shape === 'circle') {
-    ctx.arc(sx + sw / 2, sy + sh / 2, Math.min(sw, sh) / 2, 0, Math.PI * 2);
-  } else {
-    drawRoundedPath(ctx, sx, sy, sw, sh, sr);
-  }
-  ctx.fillStyle = color;
-  ctx.fill();
-  ctx.restore();
+function isJpegBuffer(buf) {
+  return buf && buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8;
 }
 
-function drawSlotDrawable(ctx, img, slot, scale = 1) {
-  const sx = slot.x * scale;
-  const sy = slot.y * scale;
-  const sw = slot.width * scale;
-  const sh = slot.height * scale;
-  const sr = slot.radius * scale;
-  const sbw = (slot.borderWidth || 0) * scale;
-  if (sw <= 0 || sh <= 0) return;
+async function fetchBuffer(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`تعذر تحميل الصورة: ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
 
-  ctx.save();
-
-  if (sbw > 0) {
-    ctx.beginPath();
-    if (slot.shape === 'circle') {
-      ctx.arc(sx + sw / 2, sy + sh / 2, Math.min(sw, sh) / 2 + sbw / 2, 0, Math.PI * 2);
-    } else {
-      drawRoundedPath(ctx, sx - sbw / 2, sy - sbw / 2, sw + sbw, sh + sbw, sr + sbw / 2);
+function buildDiscordPngProxyUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    if (u.hostname === 'cdn.discordapp.com') {
+      u.hostname = 'media.discordapp.net';
     }
-    ctx.fillStyle = slot.borderColor || '#000000';
-    ctx.fill();
+    u.searchParams.set('format', 'png');
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * فك تشفير أي صورة (PNG / JPEG / GIF / WebP عبر تحويل ديسكورد الفوري إلى PNG)
+ * إلى مصفوفة RGBA خفيفة بدون أي مكتبات أصلية ثقيلة.
+ */
+async function decodeImageBuffer(buffer, proxyUrl = null) {
+  if (isPngBuffer(buffer)) {
+    const decoded = PNG.sync.read(buffer);
+    return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
   }
 
-  ctx.beginPath();
-  if (slot.shape === 'circle') {
-    ctx.arc(sx + sw / 2, sy + sh / 2, Math.min(sw, sh) / 2, 0, Math.PI * 2);
-  } else {
-    drawRoundedPath(ctx, sx, sy, sw, sh, sr);
+  if (isJpegBuffer(buffer)) {
+    const decoded = jpeg.decode(buffer, {
+      useTArray: true,
+      formatAsRGBA: true,
+      maxMemoryUsageInMB: 128,
+      maxResolutionInMP: 40,
+    });
+    return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
   }
-  ctx.clip();
+
+  if (isGifBuffer(buffer, '')) {
+    const reader = new GifReader(new Uint8Array(buffer));
+    const data = new Uint8Array(reader.width * reader.height * 4);
+    reader.decodeAndBlitFrameRGBA(0, data);
+    return { width: reader.width, height: reader.height, data };
+  }
+
+  // صور WebP أو الصيغ الأخرى: جلبها بصيغة PNG مباشرة من خادم ديسكورد
+  const pngProxy = buildDiscordPngProxyUrl(proxyUrl);
+  if (pngProxy) {
+    const pngBuf = await fetchBuffer(pngProxy);
+    if (isPngBuffer(pngBuf)) {
+      const decoded = PNG.sync.read(pngBuf);
+      return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
+    }
+  }
+
+  throw new Error('صيغة الصورة غير مدعومة، يُرجى رفع PNG أو JPG أو GIF.');
+}
+
+function encodePngBuffer(img) {
+  return PNG.sync.write(
+    {
+      width: img.width,
+      height: img.height,
+      data: Buffer.from(img.data.buffer, img.data.byteOffset, img.data.byteLength),
+    },
+    { colorType: 6, filterType: 4 }
+  );
+}
+
+function encodeJpegBuffer(img, quality = 96) {
+  const encoded = jpeg.encode(
+    {
+      width: img.width,
+      height: img.height,
+      data: img.data,
+    },
+    quality
+  );
+  return Buffer.from(encoded.data);
+}
+
+function resizeImageBilinear(src, outW, outH) {
+  if (src.width === outW && src.height === outH) {
+    return { width: outW, height: outH, data: new Uint8Array(src.data) };
+  }
+
+  const out = new Uint8Array(outW * outH * 4);
+  const sw = src.width;
+  const sh = src.height;
+  const sData = src.data;
+  const xRatio = sw / outW;
+  const yRatio = sh / outH;
+
+  for (let y = 0; y < outH; y++) {
+    const fy = (y + 0.5) * yRatio - 0.5;
+    const y0 = Math.max(0, Math.min(sh - 1, Math.floor(fy)));
+    const y1 = Math.min(sh - 1, y0 + 1);
+    const wy = Math.max(0, fy - y0);
+    const wy0 = 1 - wy;
+    const row0 = y0 * sw;
+    const row1 = y1 * sw;
+    const dstRow = y * outW;
+
+    for (let x = 0; x < outW; x++) {
+      const fx = (x + 0.5) * xRatio - 0.5;
+      const x0 = Math.max(0, Math.min(sw - 1, Math.floor(fx)));
+      const x1 = Math.min(sw - 1, x0 + 1);
+      const wx = Math.max(0, fx - x0);
+      const wx0 = 1 - wx;
+
+      const w00 = wx0 * wy0;
+      const w10 = wx * wy0;
+      const w01 = wx0 * wy;
+      const w11 = wx * wy;
+
+      const i00 = (row0 + x0) << 2;
+      const i10 = (row0 + x1) << 2;
+      const i01 = (row1 + x0) << 2;
+      const i11 = (row1 + x1) << 2;
+      const di = (dstRow + x) << 2;
+
+      out[di] = Math.round(sData[i00] * w00 + sData[i10] * w10 + sData[i01] * w01 + sData[i11] * w11);
+      out[di + 1] = Math.round(
+        sData[i00 + 1] * w00 + sData[i10 + 1] * w10 + sData[i01 + 1] * w01 + sData[i11 + 1] * w11
+      );
+      out[di + 2] = Math.round(
+        sData[i00 + 2] * w00 + sData[i10 + 2] * w10 + sData[i01 + 2] * w01 + sData[i11 + 2] * w11
+      );
+      out[di + 3] = Math.round(
+        sData[i00 + 3] * w00 + sData[i10 + 3] * w10 + sData[i01 + 3] * w01 + sData[i11 + 3] * w11
+      );
+    }
+  }
+
+  return { width: outW, height: outH, data: out };
+}
+
+function parseHexColor(hex) {
+  const clean = (hex || '#000000').replace('#', '');
+  const n = Number.parseInt(clean.length === 3 ? clean.replace(/(.)/g, '$1$1') : clean, 16) || 0;
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function slotCoverage(px, py, sx, sy, sw, sh, radius, shape) {
+  if (shape === 'circle') {
+    const cx = sx + sw / 2;
+    const cy = sy + sh / 2;
+    const r = Math.min(sw, sh) / 2;
+    const dx = px + 0.5 - cx;
+    const dy = py + 0.5 - cy;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist <= r - 0.5) return 1;
+    if (dist >= r + 0.5) return 0;
+    return r + 0.5 - dist;
+  }
+
+  if (radius <= 0) return 1;
+
+  const r = Math.min(radius, sw / 2, sh / 2);
+  const lx = px + 0.5 - sx;
+  const ly = py + 0.5 - sy;
+
+  let cx = null;
+  let cy = null;
+  if (lx < r && ly < r) {
+    cx = r;
+    cy = r;
+  } else if (lx > sw - r && ly < r) {
+    cx = sw - r;
+    cy = r;
+  } else if (lx < r && ly > sh - r) {
+    cx = r;
+    cy = sh - r;
+  } else if (lx > sw - r && ly > sh - r) {
+    cx = sw - r;
+    cy = sh - r;
+  }
+
+  if (cx === null) return 1;
+  const dist = Math.sqrt((lx - cx) * (lx - cx) + (ly - cy) * (ly - cy));
+  if (dist <= r - 0.5) return 1;
+  if (dist >= r + 0.5) return 0;
+  return r + 0.5 - dist;
+}
+
+function drawSlotBackdrop(dst, outW, outH, slot, bgHex, scale = 1) {
+  const [br, bg, bb] = parseHexColor(bgHex);
+  const sx = slot.x * scale;
+  const sy = slot.y * scale;
+  const sw = slot.width * scale;
+  const sh = slot.height * scale;
+  const rad = (slot.radius || 0) * scale;
+
+  const xStart = Math.max(0, Math.floor(sx));
+  const yStart = Math.max(0, Math.floor(sy));
+  const xEnd = Math.min(outW, Math.ceil(sx + sw));
+  const yEnd = Math.min(outH, Math.ceil(sy + sh));
+
+  for (let y = yStart; y < yEnd; y++) {
+    const row = y * outW;
+    for (let x = xStart; x < xEnd; x++) {
+      const cov = slotCoverage(x, y, sx, sy, sw, sh, rad, slot.shape);
+      if (cov <= 0) continue;
+      const di = (row + x) << 2;
+      if (cov >= 1) {
+        dst[di] = br;
+        dst[di + 1] = bg;
+        dst[di + 2] = bb;
+        dst[di + 3] = 255;
+      } else {
+        const inv = 1 - cov;
+        dst[di] = Math.round(br * cov + dst[di] * inv);
+        dst[di + 1] = Math.round(bg * cov + dst[di + 1] * inv);
+        dst[di + 2] = Math.round(bb * cov + dst[di + 2] * inv);
+        dst[di + 3] = 255;
+      }
+    }
+  }
+}
+
+function drawSlotImage(dst, outW, outH, img, slot, scale = 1) {
+  const sx = slot.x * scale;
+  const sy = slot.y * scale;
+  const sw = slot.width * scale;
+  const sh = slot.height * scale;
+  const rad = (slot.radius || 0) * scale;
 
   const imgRatio = img.width / img.height;
   const slotRatio = sw / sh;
@@ -143,20 +334,121 @@ function drawSlotDrawable(ctx, img, slot, scale = 1) {
     offsetY = sy - (drawH - sh) / 2;
   }
 
-  ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
-  ctx.restore();
+  const xStart = Math.max(0, Math.floor(sx));
+  const yStart = Math.max(0, Math.floor(sy));
+  const xEnd = Math.min(outW, Math.ceil(sx + sw));
+  const yEnd = Math.min(outH, Math.ceil(sy + sh));
+
+  const iw = img.width;
+  const ih = img.height;
+  const sData = img.data;
+  const scaleX = iw / drawW;
+  const scaleY = ih / drawH;
+
+  for (let y = yStart; y < yEnd; y++) {
+    const fy = (y + 0.5 - offsetY) * scaleY - 0.5;
+    const y0 = Math.max(0, Math.min(ih - 1, Math.floor(fy)));
+    const y1 = Math.min(ih - 1, y0 + 1);
+    const wy = Math.max(0, fy - y0);
+    const wy0 = 1 - wy;
+    const sRow0 = y0 * iw;
+    const sRow1 = y1 * iw;
+    const dRow = y * outW;
+
+    for (let x = xStart; x < xEnd; x++) {
+      const cov = slotCoverage(x, y, sx, sy, sw, sh, rad, slot.shape);
+      if (cov <= 0) continue;
+
+      const fx = (x + 0.5 - offsetX) * scaleX - 0.5;
+      const x0 = Math.max(0, Math.min(iw - 1, Math.floor(fx)));
+      const x1 = Math.min(iw - 1, x0 + 1);
+      const wx = Math.max(0, fx - x0);
+      const wx0 = 1 - wx;
+
+      const w00 = wx0 * wy0;
+      const w10 = wx * wy0;
+      const w01 = wx0 * wy;
+      const w11 = wx * wy;
+
+      const i00 = (sRow0 + x0) << 2;
+      const i10 = (sRow0 + x1) << 2;
+      const i01 = (sRow1 + x0) << 2;
+      const i11 = (sRow1 + x1) << 2;
+
+      const r = sData[i00] * w00 + sData[i10] * w10 + sData[i01] * w01 + sData[i11] * w11;
+      const g = sData[i00 + 1] * w00 + sData[i10 + 1] * w10 + sData[i01 + 1] * w01 + sData[i11 + 1] * w11;
+      const b = sData[i00 + 2] * w00 + sData[i10 + 2] * w10 + sData[i01 + 2] * w01 + sData[i11 + 2] * w11;
+      const a = (sData[i00 + 3] * w00 + sData[i10 + 3] * w10 + sData[i01 + 3] * w01 + sData[i11 + 3] * w11) / 255;
+
+      const alpha = a * cov;
+      if (alpha <= 0) continue;
+
+      const di = (dRow + x) << 2;
+      if (alpha >= 0.999) {
+        dst[di] = Math.round(r);
+        dst[di + 1] = Math.round(g);
+        dst[di + 2] = Math.round(b);
+        dst[di + 3] = 255;
+      } else {
+        const inv = 1 - alpha;
+        dst[di] = Math.round(r * alpha + dst[di] * inv);
+        dst[di + 1] = Math.round(g * alpha + dst[di + 1] * inv);
+        dst[di + 2] = Math.round(b * alpha + dst[di + 2] * inv);
+        dst[di + 3] = 255;
+      }
+    }
+  }
+}
+
+function blendOverlayOver(dst, overlay) {
+  const len = dst.length;
+  const oData = overlay.data;
+  for (let i = 0; i < len; i += 4) {
+    const oa = oData[i + 3];
+    if (oa === 0) continue;
+    if (oa === 255) {
+      dst[i] = oData[i];
+      dst[i + 1] = oData[i + 1];
+      dst[i + 2] = oData[i + 2];
+      dst[i + 3] = 255;
+    } else {
+      const a = oa / 255;
+      const inv = 1 - a;
+      dst[i] = Math.round(oData[i] * a + dst[i] * inv);
+      dst[i + 1] = Math.round(oData[i + 1] * a + dst[i + 1] * inv);
+      dst[i + 2] = Math.round(oData[i + 2] * a + dst[i + 2] * inv);
+      dst[i + 3] = 255;
+    }
+  }
+}
+
+function compositeSingleFrame(outW, outH, scaledTpl, bannerImg, avatarImg, scale) {
+  const dst = new Uint8Array(outW * outH * 4);
+  for (let i = 3; i < dst.length; i += 4) dst[i] = 255;
+
+  if (config.template.layerOrder === 'below') {
+    drawSlotBackdrop(dst, outW, outH, config.template.bannerSlot, '#16181D', scale);
+    if (bannerImg) drawSlotImage(dst, outW, outH, bannerImg, config.template.bannerSlot, scale);
+    drawSlotBackdrop(dst, outW, outH, config.template.avatarSlot, '#111214', scale);
+    if (avatarImg) drawSlotImage(dst, outW, outH, avatarImg, config.template.avatarSlot, scale);
+    blendOverlayOver(dst, scaledTpl);
+  } else {
+    dst.set(scaledTpl.data);
+    if (bannerImg) drawSlotImage(dst, outW, outH, bannerImg, config.template.bannerSlot, scale);
+    if (avatarImg) drawSlotImage(dst, outW, outH, avatarImg, config.template.avatarSlot, scale);
+  }
+
+  return { width: outW, height: outH, data: dst };
 }
 
 function decodeGifFrames(buffer, maxFrames = 55) {
   const reader = new GifReader(new Uint8Array(buffer));
   const w = reader.width;
   const h = reader.height;
+  const totalPixels = w * h * 4;
 
-  const accumCanvas = createCanvas(w, h);
-  const accumCtx = accumCanvas.getContext('2d');
-  const tempCanvas = createCanvas(w, h);
-  const tempCtx = tempCanvas.getContext('2d');
-
+  const accum = new Uint8Array(totalPixels);
+  const frameBuf = new Uint8Array(totalPixels);
   const totalFrames = reader.numFrames();
   const step = totalFrames > maxFrames ? Math.ceil(totalFrames / maxFrames) : 1;
   const frames = [];
@@ -168,27 +460,43 @@ function decodeGifFrames(buffer, maxFrames = 55) {
     const delayMs = Math.max(20, (info.delay || 8) * 10);
 
     if (info.disposal === 3) {
-      prevBackup = accumCtx.getImageData(0, 0, w, h);
+      prevBackup = new Uint8Array(accum);
     }
 
-    const rgba = new Uint8ClampedArray(w * h * 4);
-    reader.decodeAndBlitFrameRGBA(i, rgba);
-    tempCtx.clearRect(0, 0, w, h);
-    tempCtx.putImageData(new ImageData(rgba, w, h), 0, 0);
-    accumCtx.drawImage(tempCanvas, 0, 0);
+    frameBuf.fill(0);
+    reader.decodeAndBlitFrameRGBA(i, frameBuf);
+
+    for (let p = 0; p < totalPixels; p += 4) {
+      if (frameBuf[p + 3] > 0) {
+        accum[p] = frameBuf[p];
+        accum[p + 1] = frameBuf[p + 1];
+        accum[p + 2] = frameBuf[p + 2];
+        accum[p + 3] = frameBuf[p + 3];
+      }
+    }
 
     if (i % step === 0) {
-      const snap = createCanvas(w, h);
-      snap.getContext('2d').drawImage(accumCanvas, 0, 0);
       const effectiveDelay = delayMs * step;
-      frames.push({ canvas: snap, delayMs: effectiveDelay });
+      frames.push({
+        img: { width: w, height: h, data: new Uint8Array(accum) },
+        delayMs: effectiveDelay,
+      });
       totalDurationMs += effectiveDelay;
     }
 
     if (info.disposal === 2) {
-      accumCtx.clearRect(info.x, info.y, info.width, info.height);
+      for (let fy = info.y; fy < info.y + info.height; fy++) {
+        const rowOff = fy * w;
+        for (let fx = info.x; fx < info.x + info.width; fx++) {
+          const idx = (rowOff + fx) << 2;
+          accum[idx] = 0;
+          accum[idx + 1] = 0;
+          accum[idx + 2] = 0;
+          accum[idx + 3] = 0;
+        }
+      }
     } else if (info.disposal === 3 && prevBackup) {
-      accumCtx.putImageData(prevBackup, 0, 0);
+      accum.set(prevBackup);
     }
   }
 
@@ -200,42 +508,19 @@ function pickFrameAt(decoded, elapsedMs) {
   let acc = 0;
   for (const f of decoded.frames) {
     acc += f.delayMs;
-    if (mod < acc) return f.canvas;
+    if (mod < acc) return f.img;
   }
-  return decoded.frames[decoded.frames.length - 1].canvas;
-}
-
-function compositeSingleFrame(ctx, tplImg, bannerDrawable, avatarDrawable, outW, outH, scale) {
-  ctx.clearRect(0, 0, outW, outH);
-  if (config.template.layerOrder === 'below') {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, outW, outH);
-    drawSlotBackdrop(ctx, config.template.bannerSlot, '#16181D', scale);
-    if (bannerDrawable) drawSlotDrawable(ctx, bannerDrawable, config.template.bannerSlot, scale);
-    drawSlotBackdrop(ctx, config.template.avatarSlot, '#111214', scale);
-    if (avatarDrawable) drawSlotDrawable(ctx, avatarDrawable, config.template.avatarSlot, scale);
-    ctx.drawImage(tplImg, 0, 0, outW, outH);
-  } else {
-    ctx.drawImage(tplImg, 0, 0, outW, outH);
-    if (bannerDrawable) drawSlotDrawable(ctx, bannerDrawable, config.template.bannerSlot, scale);
-    if (avatarDrawable) drawSlotDrawable(ctx, avatarDrawable, config.template.avatarSlot, scale);
-  }
-}
-
-async function fetchBuffer(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`تعذر تحميل الصورة: ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+  return decoded.frames[decoded.frames.length - 1].img;
 }
 
 /**
- * ترقية تلقائية لأي صورة ثابتة إلى أعلى جودة Super HD باستخدام @napi-rs/canvas
- * دون الحاجة لمكتبة sharp الثقيلة ودون تقليل دقة الصور العالية أصلاً.
+ * ترقية تلقائية لأي صورة ثابتة إلى أعلى جودة Super HD
+ * بمحرك RGBA خفيف بدون أي مكتبات أصلية ثقيلة ودون تقليل دقة الصور العالية أصلاً.
  */
-async function enhanceToSuperHD(buffer, role) {
-  const img = await loadImage(buffer);
-  const srcW = img.width || 1024;
-  const srcH = img.height || 1024;
+async function enhanceToSuperHD(buffer, role, proxyUrl = null) {
+  const decoded = await decodeImageBuffer(buffer, proxyUrl);
+  const srcW = decoded.width || 1024;
+  const srcH = decoded.height || 1024;
 
   const targetMinLong = role === 'banner' ? 1920 : 1024;
   const currentLong = Math.max(srcW, srcH);
@@ -248,92 +533,91 @@ async function enhanceToSuperHD(buffer, role) {
   const outW = Math.max(1, Math.round(srcW * scale));
   const outH = Math.max(1, Math.round(srcH * scale));
 
-  const canvas = createCanvas(outW, outH);
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, outW, outH);
-
-  // تحسين الحدة والوضوح (Unsharp Mask + Micro-Contrast)
-  const imgData = ctx.getImageData(0, 0, outW, outH);
-  const src = new Uint8ClampedArray(imgData.data);
-  const dst = imgData.data;
-  const amount = 0.42;
+  const resized = scale > 1 ? resizeImageBilinear(decoded, outW, outH) : decoded;
+  const src = new Uint8Array(resized.data);
+  const dst = resized.data;
+  const amount = 0.34;
   const contrast = 1.035;
 
   for (let y = 1; y < outH - 1; y++) {
     const row = y * outW;
     for (let x = 1; x < outW - 1; x++) {
-      const idx = (row + x) * 4;
-      const up = ((y - 1) * outW + x) * 4;
-      const dn = ((y + 1) * outW + x) * 4;
-      const lt = (row + x - 1) * 4;
-      const rt = (row + x + 1) * 4;
+      const i = (row + x) << 2;
+      const top = i - (outW << 2);
+      const bot = i + (outW << 2);
+      const lft = i - 4;
+      const rgt = i + 4;
 
       for (let c = 0; c < 3; c++) {
-        const center = src[idx + c];
         const blur =
-          (src[up + c] + src[dn + c] + src[lt + c] + src[rt + c] + center * 4) * 0.125;
-        const sharpened = center + (center - blur) * amount;
-        const v = Math.round((sharpened - 128) * contrast + 128);
-        dst[idx + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+          (src[i + c] * 4 + src[top + c] + src[bot + c] + src[lft + c] + src[rgt + c]) * 0.125;
+        let v = src[i + c] + (src[i + c] - blur) * amount;
+        v = (v - 128) * contrast + 128;
+        dst[i + c] = v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
       }
     }
   }
-  ctx.putImageData(imgData, 0, 0);
 
-  const pngBuffer = await canvas.encode('png');
-  const MAX_DISCORD_BYTES = 9.5 * 1024 * 1024;
-  if (pngBuffer.length <= MAX_DISCORD_BYTES) {
-    return { buffer: pngBuffer, ext: 'png' };
+  const pngBuffer = encodePngBuffer(resized);
+  if (pngBuffer.length <= 9_500_000) {
+    return { buffer: pngBuffer, ext: 'png', img: resized };
   }
 
-  const hqJpgBuffer = await canvas.encode('jpeg', 98);
-  return { buffer: hqJpgBuffer, ext: 'jpg' };
+  const jpgBuffer = encodeJpegBuffer(resized, 96);
+  return { buffer: jpgBuffer, ext: 'jpg', img: resized };
 }
 
-// صانع ملف ZIP يدعم أسماء الملفات العربية (UTF-8) بدون أي مكتبات إضافية أو ضغط يقلل الجودة
-const ZIP_CRC_TABLE = new Uint32Array(256);
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-  ZIP_CRC_TABLE[n] = c >>> 0;
-}
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
 
-function zipCrc32(buf) {
-  let c = 0xffffffff;
+function crc32Buffer(buf) {
+  let crc = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
-    c = ZIP_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
   }
-  return (c ^ 0xffffffff) >>> 0;
+  return (crc ^ 0xffffffff) >>> 0;
 }
 
+/**
+ * إنشاء ملف ZIP قياسي يدعم الأسماء العربية UTF-8 بدون فقدان جودة (STORE)
+ * وبدون أي مكتبة إضافية لضمان حجم خفيف على الاستضافة.
+ */
 function createUtf8ZipBuffer(entries) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
 
-  for (const { name, data } of entries) {
-    const nameBuf = Buffer.from(name, 'utf8');
-    const crc = zipCrc32(data);
-    const size = data.length;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+    const crc = crc32Buffer(dataBuf);
+    const size = dataBuf.length;
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0x0800, 6); // UTF-8 flag للأسماء العربية
-    local.writeUInt16LE(0, 8); // STORE بدون فقدان جودة
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8);
     local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(size, 18);
     local.writeUInt32LE(size, 22);
     local.writeUInt16LE(nameBuf.length, 26);
-    localParts.push(local, nameBuf, data);
+    localParts.push(local, nameBuf, dataBuf);
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
     central.writeUInt16LE(20, 4);
     central.writeUInt16LE(20, 6);
-    central.writeUInt16LE(0x0800, 8); // UTF-8 flag
+    central.writeUInt16LE(0x0800, 8);
     central.writeUInt16LE(0, 10);
     central.writeUInt32LE(crc, 16);
     central.writeUInt32LE(size, 20);
@@ -356,10 +640,6 @@ function createUtf8ZipBuffer(entries) {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
-/**
- * فك حزمة ZIP (STORE) في الذاكرة لاسترجاع الصور بأسمائها العربية الأصلية
- * إذا أُعيد تشغيل البوت أو مُسحت الملفات المؤقتة من الاستضافة.
- */
 function extractUtf8ZipBuffer(buf) {
   const entries = [];
   let offset = 0;
@@ -395,13 +675,6 @@ function decodePermanentToken(token) {
   if (token.startsWith('c:')) return `https://files.catbox.moe/${token.slice(2)}`;
   if (token.startsWith('p:')) return `https://pomf2.lain.la/f/${token.slice(2)}`;
   return null;
-}
-
-function getMimeByExt(ext) {
-  if (ext === 'gif') return 'image/gif';
-  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
-  if (ext === 'zip') return 'application/zip';
-  return 'image/png';
 }
 
 /**
@@ -446,6 +719,14 @@ async function uploadPermanentFile(buffer, filename, mimeType) {
   return null;
 }
 
+let cachedTemplateImg = null;
+async function getTemplateImage() {
+  if (cachedTemplateImg) return cachedTemplateImg;
+  const tplBuf = fs.readFileSync(path.resolve(config.template.path));
+  cachedTemplateImg = await decodeImageBuffer(tplBuf);
+  return cachedTemplateImg;
+}
+
 async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
   const postId = crypto.randomBytes(6).toString('hex');
   const postFolder = path.join(UPLOADS_DIR, postId);
@@ -461,14 +742,14 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const rawExt = getExtension(bannerAtt.name, bannerAtt.contentType || '');
     const animated = isGifBuffer(rawBuffer, rawExt);
     const result = animated
-      ? { buffer: rawBuffer, ext: 'gif' }
-      : await enhanceToSuperHD(rawBuffer, 'banner');
+      ? { buffer: rawBuffer, ext: 'gif', img: null }
+      : await enhanceToSuperHD(rawBuffer, 'banner', bannerAtt.proxyURL || bannerAtt.url);
     const renamedName = `${config.naming.bannerPrefix}.${result.ext}`;
     const localFile = path.join(postFolder, `banner.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'banner', renamedName, localFile });
     rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
-    bannerData = { buffer: result.buffer, animated };
+    bannerData = { buffer: result.buffer, animated, img: result.img };
   }
 
   if (avatarAtt) {
@@ -476,28 +757,25 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const rawExt = getExtension(avatarAtt.name, avatarAtt.contentType || '');
     const animated = isGifBuffer(rawBuffer, rawExt);
     const result = animated
-      ? { buffer: rawBuffer, ext: 'gif' }
-      : await enhanceToSuperHD(rawBuffer, 'avatar');
+      ? { buffer: rawBuffer, ext: 'gif', img: null }
+      : await enhanceToSuperHD(rawBuffer, 'avatar', avatarAtt.proxyURL || avatarAtt.url);
     const renamedName = `${config.naming.avatarPrefix}.${result.ext}`;
     const localFile = path.join(postFolder, `avatar.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'avatar', renamedName, localFile });
     rawEntries.push({ name: renamedName, data: result.buffer, ext: result.ext });
-    avatarData = { buffer: result.buffer, animated };
+    avatarData = { buffer: result.buffer, animated, img: result.img };
   }
 
   savePostRecord(postId, savedFiles);
 
-  // ضغط الصورة أو الصورتين داخل ZIP بدون فقدان جودة ورفعه كرابط دائم
-  // بحيث ينزّل الملف على الجهاز علطول عند الضغط على زر 💾 (حتى لو البوت طافي)
-  // ويسمح لزر «معاينة» باسترجاع الصور حتى بعد إعادة تشغيل البوت أو مسح ملفات الاستضافة.
   let permanentZipUrl = null;
   if (rawEntries.length > 0) {
     const zipBuffer = createUtf8ZipBuffer(rawEntries);
     permanentZipUrl = await uploadPermanentFile(zipBuffer, 'barq-pack.zip', 'application/zip');
   }
 
-  const tplImg = await loadImage(path.resolve(config.template.path));
+  const tplImg = await getTemplateImage();
   const hasAnimatedGif = Boolean(bannerData?.animated || avatarData?.animated);
 
   let previewBuffer;
@@ -509,26 +787,24 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     const scale = config.template.width > maxW ? maxW / config.template.width : 1;
     const outW = Math.round(config.template.width * scale);
     const outH = Math.round(config.template.height * scale);
+    const scaledTpl = resizeImageBilinear(tplImg, outW, outH);
 
     const bannerGif = bannerData?.animated ? decodeGifFrames(bannerData.buffer, maxFrames) : null;
     const avatarGif = avatarData?.animated ? decodeGifFrames(avatarData.buffer, maxFrames) : null;
-    const bannerStatic = bannerData && !bannerData.animated ? await loadImage(bannerData.buffer) : null;
-    const avatarStatic = avatarData && !avatarData.animated ? await loadImage(avatarData.buffer) : null;
+    const bannerStatic = bannerData && !bannerData.animated ? bannerData.img : null;
+    const avatarStatic = avatarData && !avatarData.animated ? avatarData.img : null;
 
     const driver = bannerGif || avatarGif;
-    const canvas = createCanvas(outW, outH);
-    const ctx = canvas.getContext('2d');
     const gif = GIFEncoder();
 
     let elapsed = 0;
     for (const frame of driver.frames) {
       const bDraw = bannerGif ? pickFrameAt(bannerGif, elapsed) : bannerStatic;
       const aDraw = avatarGif ? pickFrameAt(avatarGif, elapsed) : avatarStatic;
-      compositeSingleFrame(ctx, tplImg, bDraw, aDraw, outW, outH, scale);
+      const composited = compositeSingleFrame(outW, outH, scaledTpl, bDraw, aDraw, scale);
 
-      const { data } = ctx.getImageData(0, 0, outW, outH);
-      const palette = quantize(data, 256);
-      const index = applyPalette(data, palette);
+      const palette = quantize(composited.data, 256);
+      const index = applyPalette(composited.data, palette);
       gif.writeFrame(index, outW, outH, { palette, delay: frame.delayMs, repeat: 0 });
       elapsed += frame.delayMs;
     }
@@ -539,14 +815,21 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
   } else {
     const outW = config.template.width;
     const outH = config.template.height;
-    const canvas = createCanvas(outW, outH);
-    const ctx = canvas.getContext('2d');
+    const scaledTpl =
+      tplImg.width === outW && tplImg.height === outH
+        ? tplImg
+        : resizeImageBilinear(tplImg, outW, outH);
 
-    const bImg = bannerData ? await loadImage(bannerData.buffer) : null;
-    const aImg = avatarData ? await loadImage(avatarData.buffer) : null;
-    compositeSingleFrame(ctx, tplImg, bImg, aImg, outW, outH, 1);
+    const composited = compositeSingleFrame(
+      outW,
+      outH,
+      scaledTpl,
+      bannerData?.img || null,
+      avatarData?.img || null,
+      1
+    );
 
-    previewBuffer = await canvas.encode('png');
+    previewBuffer = encodePngBuffer(composited);
     previewFilename = 'barq-preview.png';
   }
 

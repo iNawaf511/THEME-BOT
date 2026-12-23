@@ -14,11 +14,12 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@napi-rs/canvas": "^1.2.1",
     "discord.js": "^14.28.1",
     "dotenv": "^17.2.3",
     "gifenc": "^1.0.3",
-    "omggif": "^1.0.10"
+    "jpeg-js": "^0.4.4",
+    "omggif": "^1.0.10",
+    "pngjs": "^7.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
