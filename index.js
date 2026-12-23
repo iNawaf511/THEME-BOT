@@ -980,7 +980,18 @@ client.on('guildCreate', async (guild) => {
   }
 });
 
+client.on('error', (err) => {
+  console.error('[discord error]', err.message);
+});
+
+client.on('shardError', (err) => {
+  console.error('[shard error]', err.message);
+});
+
 client.on('interactionCreate', async (interaction) => {
+  console.log(
+    `[interaction] type=${interaction.type} name=${interaction.commandName || interaction.customId || 'unknown'} user=${interaction.user?.tag}`
+  );
   try {
     if (interaction.isChatInputCommand() && interaction.commandName === config.slashCommand) {
       const avatarAtt = interaction.options.getAttachment('الصورة');
@@ -1113,4 +1124,8 @@ if (!BOT_TOKEN) {
   process.exit(1);
 }
 
-client.login(BOT_TOKEN);
+console.log('[boot] جاري تسجيل الدخول إلى ديسكورد...');
+client.login(BOT_TOKEN).catch((err) => {
+  console.error('فشل تسجيل الدخول إلى ديسكورد:', err.message);
+  process.exit(1);
+});
