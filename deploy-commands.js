@@ -7,11 +7,11 @@ const config = JSON.parse(fs.readFileSync('./config.json', 'utf8'));
 
 const command = new SlashCommandBuilder()
   .setName(config.slashCommand)
-  .setDescription('تعبئة قالب برق بالصورة أو البنر وإرساله كإمبد بزر تحميل واحد (يدعم GIF)')
+  .setDescription('تعبئة قالب برق بالافاتار أو البنر وإرساله كإمبد مع زر تحميل ومعاينة (يدعم GIF)')
   .addAttachmentOption((opt) =>
     opt
       .setName('الصورة')
-      .setDescription('الصورة الرمزية (تُسمى تلقائياً بروفايل برق — تدعم GIF)')
+      .setDescription('صورة الافاتار (تُسمى تلقائياً افاتار برق — تدعم GIF)')
       .setRequired(false)
   )
   .addAttachmentOption((opt) =>
@@ -21,7 +21,17 @@ const command = new SlashCommandBuilder()
       .setRequired(false)
   );
 
-const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+const BOT_TOKEN = (
+  process.env.DISCORD_TOKEN ||
+  process.env.TOKEN ||
+  process.env.BOT_TOKEN ||
+  process.env.DISCORD_BOT_TOKEN ||
+  ''
+)
+  .trim()
+  .replace(/^["']|["']$/g, '');
+
+const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
 
 async function deploy() {
   try {

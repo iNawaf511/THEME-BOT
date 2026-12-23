@@ -64,8 +64,7 @@ export const DiscordSimulator: React.FC<DiscordSimulatorProps> = ({
   const bannerAsset = assets.find((a) => a.role === 'banner') ?? null;
   const avatarAsset = assets.find((a) => a.role === 'avatar') ?? null;
 
-  const handleSingleButtonClick = async (msg: SimulatedMessage) => {
-    onToggleEphemeral(msg.id, true);
+  const handleDirectDownloadClick = async (msg: SimulatedMessage) => {
     const result = await downloadMessageAssets(
       msg.attachments,
       `صور-${settings.botName || 'برق'}.zip`
@@ -85,6 +84,10 @@ export const DiscordSimulator: React.FC<DiscordSimulatorProps> = ({
         return next;
       });
     }, 3500);
+  };
+
+  const handlePreviewButtonClick = (msg: SimulatedMessage) => {
+    onToggleEphemeral(msg.id, !msg.ephemeralVisible);
   };
 
   return (
@@ -198,15 +201,24 @@ export const DiscordSimulator: React.FC<DiscordSimulatorProps> = ({
                       </div>
                     </div>
 
-                    {/* ONE Single Button Underneath the Embed */}
-                    <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                    {/* Dual Buttons Underneath Embed: Icon-only 💾 direct download + معاينة preview */}
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
                       <button
                         type="button"
-                        onClick={() => handleSingleButtonClick(msg)}
-                        className="px-4 py-2 text-xs font-medium text-white bg-[#4E5058] hover:bg-[#6D6F78] active:bg-[#5C5E66] rounded-[4px] transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                        onClick={() => handleDirectDownloadClick(msg)}
+                        aria-label="تحميل الصور مباشرة"
+                        title="تحميل مباشر على الجهاز"
+                        className="px-3 py-1.5 text-base leading-none text-white bg-[#4E5058] hover:bg-[#6D6F78] active:bg-[#5C5E66] rounded-[4px] transition-colors flex items-center justify-center shrink-0 cursor-pointer"
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>{msg.buttonLabel || 'تحميل الصور'}</span>
+                        <span aria-hidden="true">{msg.downloadEmoji || settings.downloadEmoji || '💾'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewButtonClick(msg)}
+                        className="px-4 py-2 text-xs font-medium text-white bg-[#4E5058] hover:bg-[#6D6F78] active:bg-[#5C5E66] rounded-[4px] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <span>{msg.buttonLabel || settings.buttonLabel || 'معاينة'}</span>
                       </button>
 
                       {downloadNotice[msg.id] && (
@@ -306,7 +318,7 @@ export const DiscordSimulator: React.FC<DiscordSimulatorProps> = ({
               dir="ltr"
               className="font-mono text-xs font-semibold px-2 py-1 rounded bg-[#1E1F22] text-white shrink-0"
             >
-              /{settings.commandName.trim() || 'برق'}
+              /{settings.commandName.trim() || 'avt'}
             </span>
 
             {/* Option 1: الصورة */}
@@ -434,15 +446,26 @@ export const DiscordSimulator: React.FC<DiscordSimulatorProps> = ({
             />
           </label>
 
-          <label className="flex flex-col gap-1">
-            <span className="text-xs text-slate-400">نص الزر الواحد أسفل الإمبد</span>
-            <input
-              type="text"
-              value={settings.buttonLabel}
-              onChange={(e) => onUpdateSettings({ buttonLabel: e.target.value })}
-              className="px-3 py-2 text-xs bg-[#0B0E14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-[#5865F2]"
-            />
-          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="flex flex-col gap-1">
+              <span className="text-xs text-slate-400">رمز زر التحميل (بدون نص)</span>
+              <input
+                type="text"
+                value={settings.downloadEmoji}
+                onChange={(e) => onUpdateSettings({ downloadEmoji: e.target.value })}
+                className="px-3 py-2 text-xs bg-[#0B0E14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-[#5865F2]"
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-xs text-slate-400">نص زر المعاينة</span>
+              <input
+                type="text"
+                value={settings.buttonLabel}
+                onChange={(e) => onUpdateSettings({ buttonLabel: e.target.value })}
+                className="px-3 py-2 text-xs bg-[#0B0E14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-[#5865F2]"
+              />
+            </label>
+          </div>
 
           <label className="flex flex-col gap-1">
             <span className="text-xs text-slate-400">عنوان الإمبد (اختياري)</span>
@@ -512,7 +535,7 @@ export const DiscordSimulator: React.FC<DiscordSimulatorProps> = ({
           </label>
 
           <label className="flex flex-col gap-1">
-            <span className="text-xs text-slate-400">اسم الصورة (البروفايل)</span>
+            <span className="text-xs text-slate-400">اسم الصورة (الافاتار)</span>
             <input
               type="text"
               value={settings.avatarFilePrefix}

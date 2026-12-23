@@ -25,18 +25,19 @@ import { getPresetTemplates } from './utils/templatePresets';
 
 const SAMPLE_BANNER_URL = '/src/assets/images/sample_barq_banner_1797924534343.jpg';
 const SAMPLE_AVATAR_URL = '/src/assets/images/sample_barq_avatar_1797924537365.jpg';
-const SETTINGS_STORAGE_KEY = 'barq-bot-studio-settings-v3';
+const SETTINGS_STORAGE_KEY = 'barq-bot-studio-settings-v4';
 
 const DEFAULT_SETTINGS: BotSettings = {
   botName: 'برق',
-  commandName: 'برق',
+  commandName: 'avt',
   executorUsername: 'nawaf',
   embedTitle: '',
   embedFooter: '',
   embedColor: '#2B2D31',
-  buttonLabel: 'تحميل الصور',
+  downloadEmoji: '💾',
+  buttonLabel: 'معاينة',
   bannerFilePrefix: 'بنر برق',
-  avatarFilePrefix: 'بروفايل برق',
+  avatarFilePrefix: 'افاتار برق',
 };
 
 function loadSavedSettings(): BotSettings {
@@ -131,7 +132,7 @@ export default function App() {
             {
               id: `msg-init-${Date.now()}`,
               timestamp: `اليوم الساعة ${formatArabicTime(new Date())}`,
-              commandText: `/${settings.commandName.trim() || 'برق'}`,
+              commandText: `/${settings.commandName.trim() || 'avt'}`,
               executorUsername: settings.executorUsername || 'nawaf',
               templateSnapshot: { ...template },
               compositeDataUrl: dataUrl,
@@ -142,7 +143,8 @@ export default function App() {
               embedColor: settings.embedColor,
               embedTitle: settings.embedTitle,
               embedFooter: settings.embedFooter,
-              buttonLabel: settings.buttonLabel,
+              downloadEmoji: settings.downloadEmoji || '💾',
+              buttonLabel: settings.buttonLabel || 'معاينة',
               ephemeralVisible: false,
               downloadsTriggered: 0,
             },
@@ -159,6 +161,7 @@ export default function App() {
   }, [
     template,
     renamedAssets,
+    settings.downloadEmoji,
     settings.buttonLabel,
     settings.commandName,
     settings.embedColor,
@@ -297,7 +300,7 @@ export default function App() {
       const newMsg: SimulatedMessage = {
         id: `msg-${Date.now()}`,
         timestamp: `اليوم الساعة ${formatArabicTime(new Date())}`,
-        commandText: `/${settings.commandName.trim() || 'برق'}`,
+        commandText: `/${settings.commandName.trim() || 'avt'}`,
         executorUsername: settings.executorUsername || 'nawaf',
         templateSnapshot: { ...template },
         compositeDataUrl: rendered,
@@ -308,7 +311,8 @@ export default function App() {
         embedColor: settings.embedColor,
         embedTitle: settings.embedTitle,
         embedFooter: settings.embedFooter,
-        buttonLabel: settings.buttonLabel,
+        downloadEmoji: settings.downloadEmoji || '💾',
+        buttonLabel: settings.buttonLabel || 'معاينة',
         ephemeralVisible: false,
         downloadsTriggered: 0,
       };
@@ -427,9 +431,9 @@ export default function App() {
             </h1>
             <p className="text-xs sm:text-sm text-slate-400 mt-1">
               {activeTab === 'template' &&
-                'قالبك مفرّغ بدقة البكسل دون المساس بشارة ⚡ BRQ أو الشارات أو علامة الحالة؛ ارفع صورة أو GIF للبنر أو البروفايل لمعاينتها فوراً.'}
+                'قالبك مفرّغ بدقة البكسل دون المساس بشارة ⚡ BRQ أو الشارات أو علامة الحالة؛ ارفع صورة أو GIF للبنر أو الافاتار لمعاينتها فوراً.'}
               {activeTab === 'preview' &&
-                'أمر واحد فقط (/برق) بخيارين: الصورة والبنر — يرسله مباشرة بنفس الروم كإمبد متحرك (للـ GIF) أسفله زر تحميل واحد.'}
+                'أمر واحد فقط (/avt) بخيارين: الصورة والبنر — يرسله مباشرة بنفس الروم كإمبد متحرك (للـ GIF) أسفله زر تحميل مباشر (💾) وزر معاينة.'}
               {activeTab === 'code' &&
                 'ملفات Node.js جاهزة للتشغيل تدعم صور GIF المتحركة داخل الإمبد ومرفق بها القالب المفرّغ assets/template.png.'}
             </p>
@@ -437,7 +441,7 @@ export default function App() {
 
           <div className="flex items-center gap-2 text-xs text-slate-400 shrink-0">
             <span className="font-mono" dir="ltr">
-              /{settings.commandName.trim() || 'برق'}
+              /{settings.commandName.trim() || 'avt'}
             </span>
             <span aria-hidden="true">·</span>
             <span>{settings.bannerFilePrefix}</span>

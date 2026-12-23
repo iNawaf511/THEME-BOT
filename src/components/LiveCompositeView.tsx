@@ -97,7 +97,7 @@ export const LiveCompositeView: React.FC<LiveCompositeViewProps> = ({
         {avatarSrc && (
           <img
             src={avatarSrc}
-            alt="بروفايل برق"
+            alt="افاتار برق"
             referrerPolicy="no-referrer"
             draggable={false}
             className="w-full h-full object-cover block"

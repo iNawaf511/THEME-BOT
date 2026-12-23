@@ -46,6 +46,7 @@ export interface BotSettings {
   embedTitle: string;
   embedFooter: string;
   embedColor: string;
+  downloadEmoji: string;
   buttonLabel: string;
   bannerFilePrefix: string;
   avatarFilePrefix: string;
@@ -65,6 +66,7 @@ export interface SimulatedMessage {
   embedColor: string;
   embedTitle: string;
   embedFooter: string;
+  downloadEmoji: string;
   buttonLabel: string;
   ephemeralVisible: boolean;
   downloadsTriggered: number;

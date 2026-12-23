@@ -33,7 +33,7 @@ export function applyAutoRenaming(
     const base =
       asset.role === 'banner'
         ? settings.bannerFilePrefix.trim() || 'بنر برق'
-        : settings.avatarFilePrefix.trim() || 'بروفايل برق';
+        : settings.avatarFilePrefix.trim() || 'افاتار برق';
 
     const suffix = count > 1 ? ` ${count}` : '';
     const renamedName = `${base}${suffix}.${asset.extension}`;

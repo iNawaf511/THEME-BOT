@@ -12,7 +12,7 @@ export interface GeneratedBotFile {
 function sanitizeSlashName(raw: string): string {
   const trimmed = raw.trim().toLowerCase().replace(/\s+/g, '-');
   const cleaned = trimmed.replace(/[^\p{L}\p{N}_-]/gu, '');
-  return cleaned.slice(0, 32) || 'برق';
+  return cleaned.slice(0, 32) || 'avt';
 }
 
 export function generateBotFiles(
@@ -30,11 +30,12 @@ export function generateBotFiles(
       color: settings.embedColor,
     },
     button: {
-      label: settings.buttonLabel || 'تحميل الصور',
+      downloadEmoji: settings.downloadEmoji || '💾',
+      previewLabel: settings.buttonLabel || 'معاينة',
     },
     naming: {
       bannerPrefix: settings.bannerFilePrefix || 'بنر برق',
-      avatarPrefix: settings.avatarFilePrefix || 'بروفايل برق',
+      avatarPrefix: settings.avatarFilePrefix || 'افاتار برق',
     },
     gif: {
       maxWidth: 624,
@@ -95,11 +96,11 @@ const config = JSON.parse(fs.readFileSync('./config.json', 'utf8'));
 // أمر واحد فقط بداخله خياران: الصورة و البنر (يدعم الصور الثابتة و GIF المتحركة)
 const command = new SlashCommandBuilder()
   .setName(config.slashCommand)
-  .setDescription('تعبئة قالب برق بالصورة أو البنر وإرساله كإمبد بزر تحميل واحد (يدعم GIF)')
+  .setDescription('تعبئة قالب برق بالافاتار أو البنر وإرساله كإمبد مع زر تحميل ومعاينة (يدعم GIF)')
   .addAttachmentOption((opt) =>
     opt
       .setName('الصورة')
-      .setDescription('الصورة الرمزية (تُسمى تلقائياً بروفايل برق — تدعم GIF)')
+      .setDescription('صورة الافاتار (تُسمى تلقائياً افاتار برق — تدعم GIF)')
       .setRequired(false)
   )
   .addAttachmentOption((opt) =>
@@ -109,7 +110,17 @@ const command = new SlashCommandBuilder()
       .setRequired(false)
   );
 
-const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+const BOT_TOKEN = (
+  process.env.DISCORD_TOKEN ||
+  process.env.TOKEN ||
+  process.env.BOT_TOKEN ||
+  process.env.DISCORD_BOT_TOKEN ||
+  ''
+)
+  .trim()
+  .replace(/^["']|["']$/g, '');
+
+const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
 
 async function deploy() {
   try {
@@ -491,6 +502,43 @@ function createUtf8ZipBuffer(entries) {
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
+function extractUtf8ZipBuffer(buf) {
+  const entries = [];
+  let offset = 0;
+  while (offset + 30 <= buf.length && buf.readUInt32LE(offset) === 0x04034b50) {
+    const compressedSize = buf.readUInt32LE(offset + 18);
+    const uncompressedSize = buf.readUInt32LE(offset + 22);
+    const nameLen = buf.readUInt16LE(offset + 26);
+    const extraLen = buf.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    const dataStart = nameStart + nameLen + extraLen;
+    if (dataStart + compressedSize > buf.length) break;
+    const name = buf.subarray(nameStart, nameStart + nameLen).toString('utf8');
+    const data = Buffer.from(buf.subarray(dataStart, dataStart + uncompressedSize));
+    entries.push({ name, data });
+    offset = dataStart + compressedSize;
+  }
+  return entries;
+}
+
+function encodePermanentToken(url) {
+  if (!url) return '';
+  if (url.startsWith('https://files.catbox.moe/')) {
+    return \`c:\${url.slice('https://files.catbox.moe/'.length)}\`;
+  }
+  if (url.startsWith('https://pomf2.lain.la/f/')) {
+    return \`p:\${url.slice('https://pomf2.lain.la/f/'.length)}\`;
+  }
+  return '';
+}
+
+function decodePermanentToken(token) {
+  if (!token) return null;
+  if (token.startsWith('c:')) return \`https://files.catbox.moe/\${token.slice(2)}\`;
+  if (token.startsWith('p:')) return \`https://pomf2.lain.la/f/\${token.slice(2)}\`;
+  return null;
+}
+
 function getMimeByExt(ext) {
   if (ext === 'gif') return 'image/gif';
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
@@ -538,7 +586,7 @@ async function uploadPermanentFile(buffer, filename, mimeType) {
 
 /**
  * يعالج خياري الأمر (الصورة / البنر)، يرقّي الصور تلقائياً إلى Super HD،
- * يغيّر أسماء الملفات تلقائياً إلى (بنر برق / بروفايل برق)، ويولّد PNG أو GIF متحركة داخل الإمبد.
+ * يغيّر أسماء الملفات تلقائياً إلى (بنر برق / افاتار برق)، ويولّد PNG أو GIF متحركة داخل الإمبد.
  */
 async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
   const postId = crypto.randomBytes(6).toString('hex');
@@ -582,17 +630,10 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
 
   savePostRecord(postId, savedFiles);
 
-  let permanentUrl = null;
-  if (rawEntries.length === 1) {
-    const single = rawEntries[0];
-    permanentUrl = await uploadPermanentFile(
-      single.data,
-      \`barq.\${single.ext}\`,
-      getMimeByExt(single.ext)
-    );
-  } else if (rawEntries.length > 1) {
+  let permanentZipUrl = null;
+  if (rawEntries.length > 0) {
     const zipBuffer = createUtf8ZipBuffer(rawEntries);
-    permanentUrl = await uploadPermanentFile(zipBuffer, 'barq-pack.zip', 'application/zip');
+    permanentZipUrl = await uploadPermanentFile(zipBuffer, 'barq-pack.zip', 'application/zip');
   }
 
   const tplImg = await loadImage(path.resolve(config.template.path));
@@ -680,18 +721,31 @@ async function buildEmbedPayload({ bannerAtt, avatarAtt, executorId }) {
     new TextDisplayBuilder().setContent(subtextLine)
   );
 
-  // زر رابط مباشر دائم يعمل حتى لو البوت طفى واشتغل أو كان طافياً تماماً!
-  const downloadButton = permanentUrl
+  const downloadEmoji = config.button?.downloadEmoji || '💾';
+  const previewLabel = config.button?.previewLabel || 'معاينة';
+
+  // زر 1: رمز فقط (💾) للتحميل المباشر على الجهاز — يعمل دائماً حتى لو البوت طافي
+  const downloadButton = permanentZipUrl
     ? new ButtonBuilder()
-        .setLabel(config.button.label || 'تحميل الصور')
+        .setEmoji(downloadEmoji)
         .setStyle(ButtonStyle.Link)
-        .setURL(permanentUrl)
+        .setURL(permanentZipUrl)
     : new ButtonBuilder()
         .setCustomId(\`barq_dl:\${postId}\`)
-        .setLabel(config.button.label || 'تحميل الصور')
+        .setEmoji(downloadEmoji)
         .setStyle(ButtonStyle.Secondary);
 
-  const row = new ActionRowBuilder().addComponents(downloadButton);
+  // زر 2: «معاينة» لإظهار الرسالة الزرقاء الخاصة داخل ديسكورد (يعمل حتى بعد ريستارت البوت)
+  const packToken = encodePermanentToken(permanentZipUrl);
+  const candidatePreviewId = packToken ? \`barq_pv:\${postId}|\${packToken}\` : \`barq_pv:\${postId}\`;
+  const previewCustomId = candidatePreviewId.length <= 100 ? candidatePreviewId : \`barq_pv:\${postId}\`;
+
+  const previewButton = new ButtonBuilder()
+    .setCustomId(previewCustomId)
+    .setLabel(previewLabel)
+    .setStyle(ButtonStyle.Secondary);
+
+  const row = new ActionRowBuilder().addComponents(downloadButton, previewButton);
 
   return {
     flags: MessageFlags.IsComponentsV2,
@@ -713,11 +767,11 @@ client.once('ready', async () => {
   try {
     const command = new SlashCommandBuilder()
       .setName(config.slashCommand)
-      .setDescription('تعبئة قالب برق بالصورة أو البنر وإرساله كإمبد بزر تحميل واحد (يدعم GIF)')
+      .setDescription('تعبئة قالب برق بالافاتار أو البنر وإرساله كإمبد مع زر تحميل ومعاينة (يدعم GIF)')
       .addAttachmentOption((opt) =>
         opt
           .setName('الصورة')
-          .setDescription('الصورة الرمزية (تُسمى تلقائياً بروفايل برق — تدعم GIF)')
+          .setDescription('صورة الافاتار (تُسمى تلقائياً افاتار برق — تدعم GIF)')
           .setRequired(false)
       )
       .addAttachmentOption((opt) =>
@@ -769,32 +823,49 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    // زر واحد أسفل الإمبد يحمّل الصورة أو الصورتين بأسماء برق التلقائية (بنر برق / بروفايل برق)
-    if (interaction.isButton() && interaction.customId.startsWith('barq_dl:')) {
-      const postId = interaction.customId.split(':')[1];
+    // زر «معاينة» لإرسال الصور برسالة زرقاء خاصة (بنر برق / افاتار برق) حتى بعد إعادة تشغيل البوت
+    if (
+      interaction.isButton() &&
+      (interaction.customId.startsWith('barq_pv:') || interaction.customId.startsWith('barq_dl:'))
+    ) {
+      const payloadPart = interaction.customId.slice(interaction.customId.indexOf(':') + 1);
+      const [postId, packToken] = payloadPart.split('|');
+
       const db = readPostsDb();
       const record = db[postId];
+      const localAttachments =
+        record && Array.isArray(record.files)
+          ? record.files
+              .filter((f) => fs.existsSync(f.localFile))
+              .map((f) => new AttachmentBuilder(f.localFile, { name: f.renamedName }))
+          : [];
 
-      if (!record || !record.files || record.files.length === 0) {
-        return interaction.reply({
-          content: 'الملفات غير متوفرة.',
+      if (localAttachments.length > 0) {
+        await interaction.reply({
+          files: localAttachments,
           flags: MessageFlags.Ephemeral,
         });
+        return;
       }
 
-      const attachments = record.files
-        .filter((f) => fs.existsSync(f.localFile))
-        .map((f) => new AttachmentBuilder(f.localFile, { name: f.renamedName }));
-
-      if (attachments.length === 0) {
-        return interaction.reply({
-          content: 'الملفات غير متوفرة.',
-          flags: MessageFlags.Ephemeral,
-        });
+      const fallbackZipUrl = decodePermanentToken(packToken);
+      if (fallbackZipUrl) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const zipBuf = await fetchBuffer(fallbackZipUrl);
+        const extracted = extractUtf8ZipBuffer(zipBuf);
+        if (extracted.length > 0) {
+          const restoredAttachments = extracted.map(
+            (entry) => new AttachmentBuilder(entry.data, { name: entry.name })
+          );
+          await interaction.editReply({ files: restoredAttachments });
+          return;
+        }
+        await interaction.editReply({ content: 'الملفات غير متوفرة.' });
+        return;
       }
 
       await interaction.reply({
-        files: attachments,
+        content: 'الملفات غير متوفرة.',
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -826,13 +897,13 @@ if (!BOT_TOKEN) {
 client.login(BOT_TOKEN);
 `;
 
-  const readmeMd = `# ${settings.botName} — بوت ديسكورد للبنرات والبروفايلات (يدعم GIF)
+  const readmeMd = `# ${settings.botName} — بوت ديسكورد للبنرات والافاتارات (يدعم GIF)
 
 بوت ديسكورد خفيف وسريع بأمر واحد فقط (\`/${slashName}\`) يحتوي على خيارين:
 - **الصورة**: تُسمى تلقائياً \`${settings.avatarFilePrefix}\`
 - **البنر**: يُسمى تلقائياً \`${settings.bannerFilePrefix}\`
 
-يرسل البوت القالب معبّأً مباشرة في نفس الروم كـ Embed أسفله زر واحد (**${settings.buttonLabel || 'تحميل الصور'}**)، ويدعم صور **GIF المتحركة** لتظهر وتتحرك داخل الإمبد مباشرة.
+يرسل البوت القالب معبّأً مباشرة في نفس الروم كـ Embed أسفله زران: زر رمز (**${settings.downloadEmoji || '💾'}**) للتحميل المباشر على الجهاز (يعمل حتى لو البوت طافي) وزر (**${settings.buttonLabel || 'معاينة'}**) لعرض رسالة معاينة خاصة داخل ديسكورد.
 
 ## التشغيل
 

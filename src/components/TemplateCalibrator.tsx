@@ -571,7 +571,7 @@ export const TemplateCalibrator: React.FC<TemplateCalibratorProps> = ({
               01. خيارا الأمر: الصورة والبنر
             </h2>
             <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              ارفع البنر أو الصورة أو كليهما (PNG / JPG / WebP / GIF متحرك). تُسمى الصورة العرضية تلقائياً «بنر برق» والرمزية «بروفايل برق».
+              ارفع البنر أو الصورة أو كليهما (PNG / JPG / WebP / GIF متحرك). تُسمى الصورة العرضية تلقائياً «بنر برق» والرمزية «افاتار برق».
             </p>
           </div>
 
@@ -666,7 +666,7 @@ export const TemplateCalibrator: React.FC<TemplateCalibratorProps> = ({
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-slate-200">خيار: الصورة</span>
               <span className="text-slate-400">
-                {avatarAsset ? avatarAsset.renamedName : 'بروفايل برق'}
+                {avatarAsset ? avatarAsset.renamedName : 'افاتار برق'}
               </span>
             </div>
 

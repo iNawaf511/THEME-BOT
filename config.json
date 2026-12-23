@@ -1,17 +1,18 @@
 {
   "botName": "برق",
-  "slashCommand": "برق",
+  "slashCommand": "avt",
   "embed": {
     "title": "",
     "footer": "",
     "color": "#2B2D31"
   },
   "button": {
-    "label": "تحميل الصور"
+    "downloadEmoji": "💾",
+    "previewLabel": "معاينة"
   },
   "naming": {
     "bannerPrefix": "بنر برق",
-    "avatarPrefix": "بروفايل برق"
+    "avatarPrefix": "افاتار برق"
   },
   "gif": {
     "maxWidth": 624,

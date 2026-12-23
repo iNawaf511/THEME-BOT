@@ -129,7 +129,7 @@ export const BotCodeExporter: React.FC<BotCodeExporterProps> = ({
             <div className="flex items-center justify-between gap-2">
               <span>الأمر الوحيد:</span>
               <span className="font-mono text-slate-200" dir="ltr">
-                /{settings.commandName.trim() || 'برق'}
+                /{settings.commandName.trim() || 'avt'}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
