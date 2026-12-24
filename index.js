@@ -713,8 +713,14 @@ function extractUtf8ZipBuffer(buf) {
 
 function encodePermanentToken(url) {
   if (!url) return '';
+  if (url.startsWith('https://u.pone.rs/')) {
+    return `r:${url.slice('https://u.pone.rs/'.length)}`;
+  }
   if (url.startsWith('https://files.catbox.moe/')) {
     return `c:${url.slice('https://files.catbox.moe/'.length)}`;
+  }
+  if (url.startsWith('https://put.icu/s/')) {
+    return `u:${url.slice('https://put.icu/s/'.length)}`;
   }
   if (url.startsWith('https://pomf2.lain.la/f/')) {
     return `p:${url.slice('https://pomf2.lain.la/f/'.length)}`;
@@ -724,12 +730,37 @@ function encodePermanentToken(url) {
 
 function decodePermanentToken(token) {
   if (!token) return null;
+  if (token.startsWith('r:')) return `https://u.pone.rs/${token.slice(2)}`;
   if (token.startsWith('c:')) return `https://files.catbox.moe/${token.slice(2)}`;
+  if (token.startsWith('u:')) return `https://put.icu/s/${token.slice(2)}`;
   if (token.startsWith('p:')) return `https://pomf2.lain.la/f/${token.slice(2)}`;
   return null;
 }
 
 async function uploadPermanentFile(buffer, filename, mimeType) {
+  // 1) pone.rs — استضافة دائمة وسريعة وتعيد رابط .zip مباشر (Content-Type: application/zip)
+  try {
+    const form = new FormData();
+    form.append('files[]', new Blob([buffer], { type: mimeType }), filename);
+    const res = await fetch('https://pone.rs/upload.php', {
+      method: 'POST',
+      body: form,
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const url = json?.files?.[0]?.url;
+      if (typeof url === 'string' && url.startsWith('https://')) {
+        console.log(`[zip] تم رفع رابط التحميل المباشر الدائم (pone.rs): ${url}`);
+        return url;
+      }
+    }
+  } catch (err) {
+    console.warn('[zip] تعذر الرفع على pone.rs:', err.message);
+  }
+
+  // 2) catbox.moe — استضافة دائمة بديلة
   try {
     const form = new FormData();
     form.append('reqtype', 'fileupload');
@@ -737,31 +768,63 @@ async function uploadPermanentFile(buffer, filename, mimeType) {
     const res = await fetch('https://catbox.moe/user/api.php', {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(12000),
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(7000),
     });
     if (res.ok) {
       const url = (await res.text()).trim();
-      if (url.startsWith('https://')) return url;
+      if (url.startsWith('https://')) {
+        console.log(`[zip] تم رفع رابط التحميل المباشر الدائم (catbox): ${url}`);
+        return url;
+      }
     }
   } catch (err) {
-    console.warn('تعذر الرفع على catbox:', err.message);
+    console.warn('[zip] تعذر الرفع على catbox:', err.message);
   }
 
+  // 3) put.icu — رابط .zip مباشر فوري (application/zip)
+  try {
+    const res = await fetch('https://put.icu/upload/', {
+      method: 'PUT',
+      body: buffer,
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': mimeType,
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const url = json?.direct_url;
+      if (typeof url === 'string' && url.startsWith('https://')) {
+        console.log(`[zip] تم رفع رابط التحميل المباشر (put.icu): ${url}`);
+        return url;
+      }
+    }
+  } catch (err) {
+    console.warn('[zip] تعذر الرفع على put.icu:', err.message);
+  }
+
+  // 4) pomf2.lain.la — احتياطي أخير
   try {
     const form = new FormData();
     form.append('files[]', new Blob([buffer], { type: mimeType }), filename);
     const res = await fetch('https://pomf2.lain.la/upload.php', {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(10000),
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(6000),
     });
     if (res.ok) {
       const json = await res.json();
       const url = json?.files?.[0]?.url;
-      if (typeof url === 'string' && url.startsWith('https://')) return url;
+      if (typeof url === 'string' && url.startsWith('https://')) {
+        console.log(`[zip] تم رفع رابط التحميل المباشر (pomf2): ${url}`);
+        return url;
+      }
     }
   } catch (err) {
-    console.warn('تعذر الرفع على pomf2:', err.message);
+    console.warn('[zip] تعذر الرفع على pomf2:', err.message);
   }
 
   return null;
@@ -870,6 +933,12 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
 
   savePostRecord(postId, savedFiles);
 
+  // نرفع ملف التحميل المباشر (.zip) بالتوازي مع تركيب القالب ليكون زر 💾 رابط تحميل مباشر من أول لحظة!
+  const zipUploadPromise =
+    rawEntries.length > 0
+      ? uploadPermanentFile(createUtf8ZipBuffer(rawEntries), 'barq-pack.zip', 'application/zip')
+      : Promise.resolve(null);
+
   const tplImg = await getTemplateImage();
   const hasAnimatedGif = Boolean(bannerData?.animated || avatarData?.animated);
 
@@ -933,6 +1002,8 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
     previewFilename = 'barq-preview.png';
   }
 
+  const permanentZipUrl = await zipUploadPromise;
+
   const previewAttachment = new AttachmentBuilder(previewBuffer, {
     name: previewFilename,
   });
@@ -943,14 +1014,16 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
       previewUrl: `attachment://${previewFilename}`,
       executorId,
       postId,
-      permanentZipUrl: null,
+      permanentZipUrl,
     }),
     files: [previewAttachment],
     allowedMentions: { parse: [] },
   };
 
-  console.log(`[avt] تم تجهيز القالب خلال ${Date.now() - startedAt}ms`);
-  return { payload, postId, previewFilename, executorId, rawEntries };
+  console.log(
+    `[avt] تم تجهيز القالب خلال ${Date.now() - startedAt}ms (التحميل المباشر: ${permanentZipUrl ? 'جاهز' : 'احتياطي'})`
+  );
+  return { payload, postId, previewFilename, executorId, rawEntries, permanentZipUrl };
 }
 
 const client = new Client({
@@ -1423,6 +1496,8 @@ function groupChannelImageMessages(messagesChronological, processedSet) {
 }
 
 async function upgradePermanentDownloadNow(sentMsg, job) {
+  // إذا كان رابط التحميل المباشر مدمجاً بالفعل قبل الإرسال فلا حاجة لأي تعديل!
+  if (job.permanentZipUrl) return;
   if (!job.rawEntries || job.rawEntries.length === 0) return;
   try {
     const zipBuffer = createUtf8ZipBuffer(job.rawEntries);
@@ -1441,6 +1516,7 @@ async function upgradePermanentDownloadNow(sentMsg, job) {
         postId: job.postId,
         permanentZipUrl,
       }),
+      attachments: Array.from(sentMsg.attachments.values()),
       allowedMentions: { parse: [] },
     });
     console.log(`[avt] تم ترقية زر التحميل الدائم بنجاح (${job.postId})`);
@@ -1450,6 +1526,7 @@ async function upgradePermanentDownloadNow(sentMsg, job) {
 }
 
 function upgradePermanentDownloadInBackground(sentMsg, job) {
+  if (job.permanentZipUrl) return;
   if (!job.rawEntries || job.rawEntries.length === 0) return;
   upgradePermanentDownloadNow(sentMsg, job).catch(() => {});
 }
