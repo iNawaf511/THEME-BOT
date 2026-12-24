@@ -184,6 +184,58 @@ function savePostRecord(postId, files, extra = {}) {
   fs.writeFileSync(POSTS_DB_PATH, JSON.stringify(db, null, 2));
 }
 
+function loadLocalFilesForPost(postId) {
+  if (!postId) return { files: [], zipFile: null, record: null };
+  const db = readPostsDb();
+  const record = db[postId] || null;
+  const files = [];
+
+  if (record && Array.isArray(record.files)) {
+    for (const f of record.files) {
+      if (f?.localFile && fs.existsSync(f.localFile)) {
+        files.push(f);
+      }
+    }
+  }
+
+  let zipFile = record?.zipFile && fs.existsSync(record.zipFile) ? record.zipFile : null;
+
+  // فحص مجلد data/uploads/<postId> مباشرة حتى لو لم يكن مسجلاً في posts.json
+  const folder = path.join(UPLOADS_DIR, postId);
+  if (fs.existsSync(folder)) {
+    try {
+      const names = fs.readdirSync(folder);
+      if (!zipFile) {
+        const foundZip = names.find((n) => n.toLowerCase().endsWith('.zip'));
+        if (foundZip) zipFile = path.join(folder, foundZip);
+      }
+      if (files.length === 0) {
+        for (const name of names) {
+          if (!/\.(png|gif|jpe?g|webp)$/i.test(name)) continue;
+          const lower = name.toLowerCase();
+          const ext = lower.split('.').pop() || 'png';
+          const isBanner = lower.startsWith('banner');
+          const isAvatar = lower.startsWith('avatar');
+          const renamedName = isBanner
+            ? `${config.naming.bannerPrefix}.${ext}`
+            : isAvatar
+              ? `${config.naming.avatarPrefix}.${ext}`
+              : name;
+          files.push({
+            role: isBanner ? 'banner' : isAvatar ? 'avatar' : 'image',
+            renamedName,
+            localFile: path.join(folder, name),
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { files, zipFile, record };
+}
+
 function getExtension(filename, contentType = '') {
   if (contentType.includes('gif')) return 'gif';
   const dot = filename.lastIndexOf('.');
@@ -932,24 +984,6 @@ function extractUtf8ZipBuffer(buf) {
   return entries;
 }
 
-function encodePermanentToken(url) {
-  if (!url) return '';
-  if (url.startsWith('d:')) return url;
-  if (url.startsWith('https://u.pone.rs/')) {
-    return `r:${url.slice('https://u.pone.rs/'.length)}`;
-  }
-  if (url.startsWith('https://files.catbox.moe/')) {
-    return `c:${url.slice('https://files.catbox.moe/'.length)}`;
-  }
-  if (url.startsWith('https://put.icu/s/')) {
-    return `u:${url.slice('https://put.icu/s/'.length)}`;
-  }
-  if (url.startsWith('https://pomf2.lain.la/f/')) {
-    return `p:${url.slice('https://pomf2.lain.la/f/'.length)}`;
-  }
-  return '';
-}
-
 function decodePermanentToken(token) {
   if (!token) return null;
   if (token.startsWith('r:')) return `https://u.pone.rs/${token.slice(2)}`;
@@ -957,161 +991,6 @@ function decodePermanentToken(token) {
   if (token.startsWith('u:')) return `https://put.icu/s/${token.slice(2)}`;
   if (token.startsWith('p:')) return `https://pomf2.lain.la/f/${token.slice(2)}`;
   return null;
-}
-
-function parseVaultToken(token) {
-  if (!token || !token.startsWith('d:')) return null;
-  const parts = token.slice(2).split(':');
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
-  return { channelId: parts[0], messageId: parts[1] };
-}
-
-const vaultChannelCache = new Map();
-
-async function getOrCreateVaultChannel(targetChannel) {
-  if (!targetChannel?.guild) return null;
-  const guild = targetChannel.guild;
-
-  const cachedId = vaultChannelCache.get(guild.id);
-  if (cachedId) {
-    const existing =
-      guild.channels.cache.get(cachedId) ||
-      (await client.channels.fetch(cachedId).catch(() => null));
-    if (existing && existing.isTextBased?.()) return existing;
-    vaultChannelCache.delete(guild.id);
-  }
-
-  const settings = readSettingsDb();
-  const savedVaultId =
-    (process.env.VAULT_CHANNEL_ID || '').trim() || settings.vaultChannels?.[guild.id] || '';
-  if (savedVaultId) {
-    const ch =
-      guild.channels.cache.get(savedVaultId) ||
-      (await client.channels.fetch(savedVaultId).catch(() => null));
-    if (ch && ch.isTextBased?.()) {
-      vaultChannelCache.set(guild.id, ch.id);
-      return ch;
-    }
-  }
-
-  // البحث عن روم مخزن برق إذا كان موجوداً مسبقاً في السيرفر
-  const existingByName = guild.channels.cache.find(
-    (c) =>
-      c.type === ChannelType.GuildText &&
-      (c.name === 'مخزن-برق' || c.name === 'barq-vault')
-  );
-  if (existingByName) {
-    vaultChannelCache.set(guild.id, existingByName.id);
-    const nextSettings = readSettingsDb();
-    nextSettings.vaultChannels = { ...(nextSettings.vaultChannels || {}), [guild.id]: existingByName.id };
-    saveSettingsDb(nextSettings);
-    return existingByName;
-  }
-
-  // إنشاء روم مخفي خاص بالبوت فقط لتخزين ملفات التحميل والمعاينة بشكل دائم لا ينتهي أبداً
-  try {
-    const botId = client.user?.id;
-    const overwrites = [
-      {
-        id: guild.roles.everyone.id,
-        deny: [PermissionFlagsBits.ViewChannel],
-      },
-    ];
-    if (botId) {
-      overwrites.push({
-        id: botId,
-        allow: [
-          PermissionFlagsBits.ViewChannel,
-          PermissionFlagsBits.SendMessages,
-          PermissionFlagsBits.AttachFiles,
-          PermissionFlagsBits.ReadMessageHistory,
-        ],
-      });
-    }
-    const created = await guild.channels.create({
-      name: 'مخزن-برق',
-      type: ChannelType.GuildText,
-      topic: 'مخزن تلقائي دائم لملفات بوت برق (لا تحذف هذا الروم لكي تبقى أزرار التحميل والمعاينة شغالة للأبد)',
-      permissionOverwrites: overwrites,
-    });
-    vaultChannelCache.set(guild.id, created.id);
-    const nextSettings = readSettingsDb();
-    nextSettings.vaultChannels = { ...(nextSettings.vaultChannels || {}), [guild.id]: created.id };
-    saveSettingsDb(nextSettings);
-    console.log(`[vault] تم إنشاء روم التخزين الدائم المخفي تلقائياً: ${created.name} (${created.id})`);
-    return created;
-  } catch (createErr) {
-    console.warn('[vault] تعذر إنشاء روم مخفي، سيتم تجربة ثريد خاص:', createErr.message);
-  }
-
-  // احتياطي: ثريد خاص داخل نفس الروم إذا لم يملك البوت صلاحية ManageChannels
-  try {
-    if (typeof targetChannel.threads?.create === 'function') {
-      const activeThreads = await targetChannel.threads.fetchActive().catch(() => null);
-      const foundThread = activeThreads?.threads?.find(
-        (t) => t.name === 'مخزن-برق' || t.name === 'barq-vault'
-      );
-      if (foundThread) {
-        vaultChannelCache.set(guild.id, foundThread.id);
-        return foundThread;
-      }
-      const createdThread = await targetChannel.threads.create({
-        name: 'مخزن-برق',
-        type: ChannelType.PrivateThread,
-        invitable: false,
-      });
-      vaultChannelCache.set(guild.id, createdThread.id);
-      const nextSettings = readSettingsDb();
-      nextSettings.vaultChannels = { ...(nextSettings.vaultChannels || {}), [guild.id]: createdThread.id };
-      saveSettingsDb(nextSettings);
-      console.log(`[vault] تم إنشاء ثريد التخزين الدائم المخفي: ${createdThread.id}`);
-      return createdThread;
-    }
-  } catch (threadErr) {
-    console.warn('[vault] تعذر إنشاء ثريد التخزين الخاص:', threadErr.message);
-  }
-
-  return null;
-}
-
-async function uploadPackToDiscordVault(targetChannel, zipBuffer, postId) {
-  if (!targetChannel || !zipBuffer || zipBuffer.length === 0) return null;
-  try {
-    const vaultChannel = await getOrCreateVaultChannel(targetChannel);
-    if (!vaultChannel) return null;
-    const msg = await vaultChannel.send({
-      content: `pack:${postId}`,
-      files: [new AttachmentBuilder(zipBuffer, { name: `barq-${postId}.zip` })],
-      allowedMentions: { parse: [] },
-    });
-    const token = `d:${vaultChannel.id}:${msg.id}`;
-    console.log(`[vault] تم حفظ النسخة الدائمة داخل ديسكورد (${token})`);
-    return token;
-  } catch (err) {
-    console.warn('[vault] تعذر الحفظ في مخزن ديسكورد:', err.message);
-    return null;
-  }
-}
-
-async function fetchPackFromDiscordVault(vaultToken) {
-  const parsed = parseVaultToken(vaultToken);
-  if (!parsed) return null;
-  try {
-    const ch =
-      client.channels.cache.get(parsed.channelId) ||
-      (await client.channels.fetch(parsed.channelId).catch(() => null));
-    if (!ch || !ch.isTextBased?.()) return null;
-    const msg = await ch.messages.fetch(parsed.messageId).catch(() => null);
-    if (!msg) return null;
-    const att = Array.from(msg.attachments.values()).find((a) =>
-      (a.name || '').toLowerCase().endsWith('.zip')
-    ) || Array.from(msg.attachments.values())[0];
-    if (!att?.url) return null;
-    return await fetchBuffer(att.url, 20000);
-  } catch (err) {
-    console.warn('[vault] تعذر استرجاع الحزمة من مخزن ديسكورد:', err.message);
-    return null;
-  }
 }
 
 function extractFreshPreviewAttachmentUrl(message) {
@@ -1154,7 +1033,7 @@ async function getTemplateImage() {
   return cachedTemplateImg;
 }
 
-function buildComponents({ previewUrl, executorId, postId, vaultToken = null }) {
+function buildComponents({ previewUrl, executorId, postId }) {
   const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
   const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
 
@@ -1183,20 +1062,13 @@ function buildComponents({ previewUrl, executorId, postId, vaultToken = null }) 
   const downloadEmoji = config.button?.downloadEmoji || '💾';
   const previewLabel = config.button?.previewLabel || 'معاينة';
 
-  const packToken = encodePermanentToken(vaultToken);
-  const candidateDownloadId = packToken ? `barq_dl:${postId}|${packToken}` : `barq_dl:${postId}`;
-  const downloadCustomId = candidateDownloadId.length <= 100 ? candidateDownloadId : `barq_dl:${postId}`;
-
   const downloadButton = new ButtonBuilder()
-    .setCustomId(downloadCustomId)
+    .setCustomId(`barq_dl:${postId}`)
     .setEmoji(downloadEmoji)
     .setStyle(ButtonStyle.Secondary);
 
-  const candidatePreviewId = packToken ? `barq_pv:${postId}|${packToken}` : `barq_pv:${postId}`;
-  const previewCustomId = candidatePreviewId.length <= 100 ? candidatePreviewId : `barq_pv:${postId}`;
-
   const previewButton = new ButtonBuilder()
-    .setCustomId(previewCustomId)
+    .setCustomId(`barq_pv:${postId}`)
     .setLabel(previewLabel)
     .setStyle(ButtonStyle.Secondary);
 
@@ -1204,7 +1076,7 @@ function buildComponents({ previewUrl, executorId, postId, vaultToken = null }) 
   return [container, row];
 }
 
-async function buildEmbedJob({ bannerAtt, avatarAtt, executorId, channel = null }) {
+async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
   const startedAt = Date.now();
   const postId = crypto.randomBytes(6).toString('hex');
   const postFolder = path.join(UPLOADS_DIR, postId);
@@ -1263,11 +1135,9 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId, channel = null 
     fs.writeFileSync(localZipFile, zipBuffer);
   }
 
-  // حفظ النسخة الدائمة داخل مخزن ديسكورد المخفي بالتوازي مع تركيب القالب (لا ينتهي أبداً ولا يرجّع 404!)
-  const vaultUploadPromise =
-    zipBuffer && channel
-      ? uploadPackToDiscordVault(channel, zipBuffer, postId)
-      : Promise.resolve(null);
+  savePostRecord(postId, savedFiles, {
+    zipFile: localZipFile,
+  });
 
   const tplImg = await getTemplateImage();
   const hasAnimatedGif = Boolean(bannerData?.animated || avatarData?.animated);
@@ -1332,12 +1202,6 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId, channel = null 
     previewFilename = 'barq-preview.png';
   }
 
-  const vaultToken = await vaultUploadPromise;
-  savePostRecord(postId, savedFiles, {
-    zipFile: localZipFile,
-    vaultToken: vaultToken || null,
-  });
-
   const previewAttachment = new AttachmentBuilder(previewBuffer, {
     name: previewFilename,
   });
@@ -1348,16 +1212,13 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId, channel = null 
       previewUrl: `attachment://${previewFilename}`,
       executorId,
       postId,
-      vaultToken,
     }),
     files: [previewAttachment],
     allowedMentions: { parse: [] },
   };
 
-  console.log(
-    `[avt] تم تجهيز القالب خلال ${Date.now() - startedAt}ms (المخزن الدائم: ${vaultToken ? 'ديسكورد ✅' : 'محلي'})`
-  );
-  return { payload, postId, previewFilename, executorId, rawEntries, vaultToken };
+  console.log(`[avt] تم تجهيز القالب وحفظه في data/uploads/${postId} خلال ${Date.now() - startedAt}ms`);
+  return { payload, postId, previewFilename, executorId, rawEntries };
 }
 
 const client = new Client({
@@ -2621,6 +2482,266 @@ async function clearAllSlashCommands() {
   );
 }
 
+let repairState = { running: false, stopRequested: false };
+
+function inspectEmbedForRepair(msg) {
+  if (!msg || msg.author?.id !== client.user?.id) return null;
+  const comps = Array.isArray(msg.components) ? msg.components : [];
+  if (comps.length === 0) return null;
+
+  let downloadBtn = null;
+  let previewBtn = null;
+  let executorId = null;
+  let mediaUrl = null;
+
+  const stack = comps.map((c) => (typeof c?.toJSON === 'function' ? c.toJSON() : c));
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+
+    if (typeof node.content === 'string' && !executorId) {
+      const m = node.content.match(/<@!?(\d+)>/);
+      if (m) executorId = m[1];
+    }
+
+    if (Array.isArray(node.items) && !mediaUrl) {
+      for (const item of node.items) {
+        const u = item?.media?.url || item?.media?.proxy_url;
+        if (typeof u === 'string' && u.startsWith('http')) {
+          mediaUrl = u;
+          break;
+        }
+      }
+    }
+
+    if (node.type === 2) {
+      const cid = typeof node.custom_id === 'string' ? node.custom_id : '';
+      const url = typeof node.url === 'string' ? node.url : '';
+      if (cid.startsWith('barq_pv:')) {
+        previewBtn = node;
+      } else if (cid.startsWith('barq_dl:') || node.style === ButtonStyle.Link || url) {
+        downloadBtn = node;
+      }
+    }
+
+    if (Array.isArray(node.components)) {
+      for (const child of node.components) stack.push(child);
+    }
+  }
+
+  if (!previewBtn && !downloadBtn) return null;
+
+  const pvCid = typeof previewBtn?.custom_id === 'string' ? previewBtn.custom_id : '';
+  const dlCid = typeof downloadBtn?.custom_id === 'string' ? downloadBtn.custom_id : '';
+
+  const refCid = pvCid || dlCid;
+  const payloadPart = refCid.includes(':') ? refCid.slice(refCid.indexOf(':') + 1) : '';
+  const [existingPostId, legacyToken] = payloadPart.split('|');
+  const postId = existingPostId || crypto.randomBytes(6).toString('hex');
+
+  const localCheck = loadLocalFilesForPost(postId);
+  const hasCleanLocalButtons =
+    dlCid === `barq_dl:${postId}` &&
+    pvCid === `barq_pv:${postId}` &&
+    (Boolean(localCheck.zipFile) || localCheck.files.length > 0);
+
+  if (hasCleanLocalButtons) {
+    return { needsRepair: false };
+  }
+
+  const legacyUrl =
+    (typeof downloadBtn?.url === 'string' && downloadBtn.url.startsWith('http')
+      ? downloadBtn.url
+      : null) || decodePermanentToken(legacyToken);
+
+  const directAtt = Array.from(msg.attachments?.values?.() || []).find(
+    (a) => /\.(png|gif|jpe?g|webp)$/i.test(a.name || '') || (a.contentType || '').startsWith('image/')
+  );
+
+  return {
+    needsRepair: true,
+    postId,
+    legacyToken: legacyToken || '',
+    legacyUrl,
+    executorId: executorId || client.user.id,
+    previewFilename: directAtt?.name || null,
+    previewUrl: directAtt?.url || mediaUrl || null,
+    hasAttachments: msg.attachments?.size > 0,
+  };
+}
+
+async function repairOldEmbedsInChannel(channel, { silent = false } = {}) {
+  if (!channel || !channel.isTextBased?.()) {
+    return { ok: false, repaired: 0, restoredOriginal: 0, restoredPreview: 0, skipped: 0, failed: 0 };
+  }
+  if (repairState.running) {
+    return { alreadyRunning: true, repaired: 0, restoredOriginal: 0, restoredPreview: 0, skipped: 0, failed: 0 };
+  }
+
+  repairState = { running: true, stopRequested: false };
+  let repaired = 0;
+  let restoredOriginal = 0;
+  let restoredPreview = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  try {
+    if (!silent) console.log(`[repair] بدء فحص المنشورات القديمة في الروم ${channel.id}...`);
+    const allMessages = await fetchAllChannelMessages(channel, 3000);
+    const targets = [];
+
+    for (const msg of allMessages) {
+      const info = inspectEmbedForRepair(msg);
+      if (!info) continue;
+      if (!info.needsRepair) {
+        skipped += 1;
+        continue;
+      }
+      targets.push({ msg, info });
+    }
+
+    if (targets.length === 0) {
+      console.log(`[repair] جميع المنشورات (${skipped}) محفوظة بالفعل في داتا البوت ولا تحتاج إصلاح.`);
+      return { ok: true, repaired: 0, restoredOriginal: 0, restoredPreview: 0, skipped, failed: 0 };
+    }
+
+    console.log(
+      `[repair] تم العثور على ${targets.length} منشور قديم سيتم حفظه في مجلد data وإصلاح أزراره...`
+    );
+
+    for (let i = 0; i < targets.length; i++) {
+      if (repairState.stopRequested) {
+        console.log(`[repair] تم إيقاف الإصلاح يدوياً عند ${repaired}/${targets.length}.`);
+        break;
+      }
+
+      const { msg, info } = targets[i];
+      try {
+        const local = loadLocalFilesForPost(info.postId);
+        let zipBuffer = null;
+        let isOriginal = false;
+        let savedFiles = local.files;
+
+        // 1) استعادة الأصل من مجلد data/uploads إن كان موجوداً
+        if (local.zipFile && fs.existsSync(local.zipFile)) {
+          zipBuffer = fs.readFileSync(local.zipFile);
+          isOriginal = true;
+        } else if (local.files.length > 0) {
+          zipBuffer = createUtf8ZipBuffer(
+            local.files.map((f) => ({ name: f.renamedName, data: fs.readFileSync(f.localFile) }))
+          );
+          isOriginal = true;
+        }
+
+        // 2) محاولة استعادة الأصل من الرابط الخارجي السابق إن كان ما زال شغالاً
+        if (!zipBuffer && info.legacyUrl) {
+          try {
+            const candidateZip = await fetchBuffer(info.legacyUrl, 10000);
+            const entries = extractUtf8ZipBuffer(candidateZip);
+            if (entries.length > 0) {
+              zipBuffer = candidateZip;
+              isOriginal = true;
+            }
+          } catch {
+            // الرابط الخارجي انتهى/محذوف (404)
+          }
+        }
+
+        // 3) إذا كان الرابط الخارجي محذوفاً والملف غير موجود محلياً، نحفظ صورة المنشور نفسها في مجلد data
+        if (!zipBuffer && info.previewUrl) {
+          const previewBuf = await fetchBuffer(info.previewUrl, 15000);
+          if (previewBuf && previewBuf.length > 0) {
+            const ext = isGifBuffer(previewBuf)
+              ? 'gif'
+              : isJpegBuffer(previewBuf)
+                ? 'jpg'
+                : 'png';
+            zipBuffer = createUtf8ZipBuffer([{ name: `برق.${ext}`, data: previewBuf }]);
+          }
+        }
+
+        if (!zipBuffer || zipBuffer.length === 0) {
+          failed += 1;
+          continue;
+        }
+
+        // حفظ النسخة في مجلد data/uploads/<postId> وملف data/posts.json فقط
+        const postFolder = path.join(UPLOADS_DIR, info.postId);
+        fs.mkdirSync(postFolder, { recursive: true });
+        const localZipPath = path.join(postFolder, 'barq-pack.zip');
+        fs.writeFileSync(localZipPath, zipBuffer);
+
+        if (savedFiles.length === 0) {
+          const extracted = extractUtf8ZipBuffer(zipBuffer);
+          savedFiles = extracted.map((entry, idx) => {
+            const ext = (entry.name.split('.').pop() || 'png').toLowerCase();
+            const localFile = path.join(postFolder, `file-${idx + 1}.${ext}`);
+            fs.writeFileSync(localFile, entry.data);
+            return { role: 'image', renamedName: entry.name, localFile };
+          });
+        }
+
+        savePostRecord(info.postId, savedFiles, {
+          zipFile: localZipPath,
+        });
+
+        const componentPreviewUrl =
+          info.hasAttachments && info.previewFilename
+            ? `attachment://${info.previewFilename}`
+            : info.previewUrl;
+
+        if (!componentPreviewUrl) {
+          failed += 1;
+          continue;
+        }
+
+        const editPayload = {
+          flags: MessageFlags.IsComponentsV2,
+          components: buildComponents({
+            previewUrl: componentPreviewUrl,
+            executorId: info.executorId,
+            postId: info.postId,
+          }),
+          allowedMentions: { parse: [] },
+        };
+        if (info.hasAttachments) {
+          editPayload.attachments = Array.from(msg.attachments.values());
+        }
+
+        await msg.edit(editPayload);
+        repaired += 1;
+        if (isOriginal) restoredOriginal += 1;
+        else restoredPreview += 1;
+
+        console.log(
+          `[repair] (${repaired}/${targets.length}) تم حفظ المنشور ${msg.id} في data وإصلاح أزراره ✅`
+        );
+      } catch (itemErr) {
+        failed += 1;
+        console.warn(`[repair] تعذر إصلاح المنشور ${msg.id}:`, itemErr.message);
+      }
+
+      await new Promise((r) => setTimeout(r, 1100));
+    }
+
+    console.log(
+      `[repair] اكتمل حفظ المنشورات القديمة في data: تم إصلاح ${repaired} (أصل كامل: ${restoredOriginal}، صورة المنشور: ${restoredPreview})، تخطي ${skipped}، فشل ${failed}.`
+    );
+    return {
+      ok: true,
+      repaired,
+      restoredOriginal,
+      restoredPreview,
+      skipped,
+      failed,
+      stopped: repairState.stopRequested,
+    };
+  } finally {
+    repairState.running = false;
+    repairState.stopRequested = false;
+  }
+}
+
 client.once('clientReady', async () => {
   console.log(`تم تشغيل ${config.botName} بنجاح: ${client.user.tag}`);
   cleanupTempFilesOnStartup();
@@ -2633,6 +2754,20 @@ client.once('clientReady', async () => {
     await clearAllSlashCommands();
   } catch (err) {
     console.error('تنبيه أثناء حذف أوامر السلاش:', err.message);
+  }
+
+  // إصلاح وترقية جميع المنشورات القديمة تلقائياً في الخلفية بعد 5 ثوانٍ من التشغيل (يتخطى المنشورات المحدّثة مسبقاً)
+  if (envWatch) {
+    setTimeout(async () => {
+      try {
+        const watchCh = await client.channels.fetch(envWatch).catch(() => null);
+        if (watchCh) {
+          await repairOldEmbedsInChannel(watchCh, { silent: false });
+        }
+      } catch (err) {
+        console.warn('[repair] تنبيه أثناء الإصلاح التلقائي:', err.message);
+      }
+    }, 5000);
   }
 });
 
@@ -2750,6 +2885,27 @@ client.on('messageCreate', async (message) => {
         zipBlastState.stopRequested = true;
         await message.react('🛑').catch(() => {});
       }
+      return;
+    }
+
+    // إيقاف إصلاح المنشورات القديمة
+    if (text === '!repairstop') {
+      if (repairState.running) {
+        repairState.stopRequested = true;
+        await message.react('🛑').catch(() => {});
+      }
+      return;
+    }
+
+    // إصلاح جميع المنشورات القديمة في الروم الحالي (أو روم الرصد التلقائي) وتحديث أزرار التحميل والمعاينة
+    if (text === '!repair' || text === '!اصلاح' || text === '!إصلاح') {
+      if (repairState.running) {
+        await message.react('⏳').catch(() => {});
+        return;
+      }
+      await message.react('🔧').catch(() => {});
+      const res = await repairOldEmbedsInChannel(message.channel, { silent: false });
+      await message.react(res.repaired > 0 ? '✅' : 'ℹ️').catch(() => {});
       return;
     }
 
@@ -3038,18 +3194,14 @@ client.on('interactionCreate', async (interaction) => {
       const payloadPart = interaction.customId.slice(interaction.customId.indexOf(':') + 1);
       const [postId, packToken] = payloadPart.split('|');
 
-      const db = readPostsDb();
-      const record = db[postId];
-      const existingLocalFiles =
-        record && Array.isArray(record.files)
-          ? record.files.filter((f) => fs.existsSync(f.localFile))
-          : [];
+      const local = loadLocalFilesForPost(postId);
+      const existingLocalFiles = local.files;
 
-      // 1) إذا كانت الملفات موجودة محلياً على القرص -> رد فوري
+      // 1) إذا كانت الملفات موجودة في داتا البوت (data/uploads) -> رد فوري
       if (isDownload) {
-        if (record?.zipFile && fs.existsSync(record.zipFile)) {
+        if (local.zipFile && fs.existsSync(local.zipFile)) {
           await interaction.reply({
-            files: [new AttachmentBuilder(record.zipFile, { name: `barq-${postId}.zip` })],
+            files: [new AttachmentBuilder(local.zipFile, { name: `barq-${postId}.zip` })],
             flags: MessageFlags.Ephemeral,
           });
           return;
@@ -3077,57 +3229,73 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
-      // 2) استرجاع الحزمة من مخزن ديسكورد الدائم (لا ينتهي أبداً ولا يعطي 404)
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-      const vaultToken =
-        (packToken && packToken.startsWith('d:') ? packToken : null) ||
-        (record?.vaultToken && record.vaultToken.startsWith('d:') ? record.vaultToken : null);
-
+      // 2) محاولة استرجاع من رابط قديم إن وجد وحفظه مباشرة في مجلد data
       let zipBuf = null;
-      if (vaultToken) {
-        zipBuf = await fetchPackFromDiscordVault(vaultToken);
-      }
-
-      // 3) محاولة استرجاع الروابط الخارجية القديمة (إن لم تُحذف بعد)
-      if (!zipBuf) {
-        const legacyUrl = decodePermanentToken(packToken);
-        if (legacyUrl) {
-          try {
-            zipBuf = await fetchBuffer(legacyUrl, 12000);
-          } catch {
-            zipBuf = null;
-          }
+      const legacyUrl = decodePermanentToken(packToken);
+      if (legacyUrl) {
+        try {
+          zipBuf = await fetchBuffer(legacyUrl, 12000);
+        } catch {
+          zipBuf = null;
         }
       }
 
       if (zipBuf && zipBuf.length > 0) {
+        const postFolder = path.join(UPLOADS_DIR, postId);
+        fs.mkdirSync(postFolder, { recursive: true });
+        const localZipPath = path.join(postFolder, 'barq-pack.zip');
+        fs.writeFileSync(localZipPath, zipBuf);
+        const extracted = extractUtf8ZipBuffer(zipBuf);
+        const saved = extracted.map((entry, idx) => {
+          const ext = (entry.name.split('.').pop() || 'png').toLowerCase();
+          const localFile = path.join(postFolder, `file-${idx + 1}.${ext}`);
+          fs.writeFileSync(localFile, entry.data);
+          return { role: 'image', renamedName: entry.name, localFile };
+        });
+        savePostRecord(postId, saved, { zipFile: localZipPath });
+
         if (isDownload) {
           await interaction.editReply({
             files: [new AttachmentBuilder(zipBuf, { name: `barq-${postId}.zip` })],
           });
           return;
         }
-        const extracted = extractUtf8ZipBuffer(zipBuf);
         if (extracted.length > 0) {
-          const restoredAttachments = extracted.map(
-            (entry) => new AttachmentBuilder(entry.data, { name: entry.name })
-          );
-          await interaction.editReply({ files: restoredAttachments });
+          await interaction.editReply({
+            files: extracted.map((entry) => new AttachmentBuilder(entry.data, { name: entry.name })),
+          });
           return;
         }
       }
 
-      // 4) حل احتياطي نظيف للمنشورات القديمة جداً التي انتهى رابطها من الموقع الخارجي (بدون خطأ 404!)
+      // 3) حل احتياطي نظيف للمنشورات القديمة (حفظ صورة المنشور في مجلد data مباشرة بدون 404)
       const freshPreview = extractFreshPreviewAttachmentUrl(interaction.message);
       if (freshPreview?.url) {
         try {
           const previewBuf = await fetchBuffer(freshPreview.url, 15000);
-          await interaction.editReply({
-            content:
-              '⚠️ هذا المنشور قديم وانحذف ملفه من موقع الرفع الخارجي السابق — هذه صورة القالب المحفوظة، والمنشورات الجديدة صارت محفوظة دائماً داخل ديسكورد ولن تنتهي أبداً.',
-            files: [new AttachmentBuilder(previewBuf, { name: freshPreview.name })],
+          const ext = isGifBuffer(previewBuf) ? 'gif' : isJpegBuffer(previewBuf) ? 'jpg' : 'png';
+          const postFolder = path.join(UPLOADS_DIR, postId);
+          fs.mkdirSync(postFolder, { recursive: true });
+          const localImgPath = path.join(postFolder, `file-1.${ext}`);
+          const localZipPath = path.join(postFolder, 'barq-pack.zip');
+          const fallbackZip = createUtf8ZipBuffer([{ name: `برق.${ext}`, data: previewBuf }]);
+          fs.writeFileSync(localImgPath, previewBuf);
+          fs.writeFileSync(localZipPath, fallbackZip);
+          savePostRecord(postId, [{ role: 'image', renamedName: `برق.${ext}`, localFile: localImgPath }], {
+            zipFile: localZipPath,
           });
+
+          if (isDownload) {
+            await interaction.editReply({
+              files: [new AttachmentBuilder(fallbackZip, { name: `barq-${postId}.zip` })],
+            });
+          } else {
+            await interaction.editReply({
+              files: [new AttachmentBuilder(previewBuf, { name: `برق.${ext}` })],
+            });
+          }
           return;
         } catch {
           // ننتقل للرسالة النظيفة
@@ -3135,7 +3303,7 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       await interaction.editReply({
-        content: 'ملفات هذا المنشور القديم لم تعد متوفرة على موقع الرفع السابق، والمنشورات الجديدة صارت محفوظة دائماً داخل ديسكورد.',
+        content: 'الملفات غير متوفرة حالياً.',
       });
     }
   } catch (err) {
