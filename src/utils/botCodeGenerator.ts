@@ -31,7 +31,7 @@ export function generateBotFiles(
     botName: settings.botName,
     slashCommand: slashName,
     watchChannelId: '1567001669471047750',
-    deleteSourceMessage: false,
+    deleteSourceMessage: true,
     embed: {
       title: settings.embedTitle,
       footer: settings.embedFooter,

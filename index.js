@@ -839,7 +839,7 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
   let avatarData = null;
 
   if (bannerAtt) {
-    const rawBuffer = await fetchBuffer(bannerAtt.url);
+    const rawBuffer = bannerAtt._cachedBuffer || (await fetchBuffer(bannerAtt.url));
     const rawExt = getExtension(bannerAtt.name, bannerAtt.contentType || '');
     const animated = isGifBuffer(rawBuffer, rawExt);
     const result = animated
@@ -854,7 +854,7 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
   }
 
   if (avatarAtt) {
-    const rawBuffer = await fetchBuffer(avatarAtt.url);
+    const rawBuffer = avatarAtt._cachedBuffer || (await fetchBuffer(avatarAtt.url));
     const rawExt = getExtension(avatarAtt.name, avatarAtt.contentType || '');
     const animated = isGifBuffer(rawBuffer, rawExt);
     const result = animated
@@ -1038,13 +1038,298 @@ function markMessagesProcessed(ids) {
 function isImageAttachment(att) {
   if (!att) return false;
   if (att.contentType && att.contentType.toLowerCase().startsWith('image/')) return true;
-  const name = (att.name || '').toLowerCase();
+  const name = (att.name || att.url || '').toLowerCase();
   return /\.(png|jpe?g|webp|gif)(\?|$)/i.test(name);
 }
 
+function guessNameFromUrl(urlStr, fallback = 'image.png') {
+  try {
+    const pathname = new URL(urlStr).pathname;
+    const base = pathname.split('/').filter(Boolean).pop();
+    if (base && /\.(png|jpe?g|webp|gif)$/i.test(base)) return base;
+  } catch {
+    // ignore malformed URL
+  }
+  return fallback;
+}
+
+function normalizeImageDedupKey(urlStr) {
+  if (!urlStr) return '';
+  try {
+    const u = new URL(urlStr);
+    return `${u.hostname}${u.pathname}`.toLowerCase();
+  } catch {
+    return urlStr.split('?')[0].toLowerCase();
+  }
+}
+
+function isLikelyImageUrl(urlStr) {
+  if (!urlStr || !/^https?:\/\//i.test(urlStr)) return false;
+  try {
+    const u = new URL(urlStr);
+    const pathLower = u.pathname.toLowerCase();
+    if (/\.(png|jpe?g|webp|gif)$/i.test(pathLower)) return true;
+    const host = u.hostname.toLowerCase();
+    if (
+      (host === 'cdn.discordapp.com' || host === 'media.discordapp.net') &&
+      (pathLower.includes('/avatars/') ||
+        pathLower.includes('/banners/') ||
+        pathLower.includes('/attachments/'))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function peekBufferDimensions(buf) {
+  if (!buf || buf.length < 16) return null;
+
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf.length >= 24) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+
+  // GIF
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+
+  // WebP
+  if (
+    buf.length >= 30 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X') {
+      const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      return { width: w, height: h };
+    }
+    if (chunk === 'VP8 ' && buf.length >= 30) {
+      const w = buf.readUInt16LE(26) & 0x3fff;
+      const h = buf.readUInt16LE(28) & 0x3fff;
+      return { width: w, height: h };
+    }
+    if (chunk === 'VP8L' && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const w = (bits & 0x3fff) + 1;
+      const h = ((bits >> 14) & 0x3fff) + 1;
+      return { width: w, height: h };
+    }
+  }
+
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        const height = buf.readUInt16BE(offset + 5);
+        const width = buf.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) return { width, height };
+        break;
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (segLen < 2) break;
+      offset += 2 + segLen;
+    }
+  }
+
+  return null;
+}
+
+async function ensureImageDimensions(imgObj) {
+  if (!imgObj) return imgObj;
+  if (imgObj.width > 0 && imgObj.height > 0) return imgObj;
+  try {
+    const buf = imgObj._cachedBuffer || (await fetchBuffer(imgObj.url));
+    imgObj._cachedBuffer = buf;
+    const dims = peekBufferDimensions(buf);
+    if (dims && dims.width > 0 && dims.height > 0) {
+      imgObj.width = dims.width;
+      imgObj.height = dims.height;
+    }
+  } catch {
+    // fallback to hintRole if unreachable during peek
+  }
+  return imgObj;
+}
+
+function collectImagesFromComponents(components, pushImage) {
+  if (!Array.isArray(components)) return;
+  for (const comp of components) {
+    if (!comp) continue;
+    // MediaGallery (type 12) items
+    if (Array.isArray(comp.items)) {
+      for (const item of comp.items) {
+        const media = item?.media;
+        if (media?.url) {
+          pushImage({
+            url: media.url,
+            proxyURL: media.proxyURL || media.url,
+            name: guessNameFromUrl(media.url),
+            contentType: media.contentType || '',
+            width: media.width || 0,
+            height: media.height || 0,
+            hintRole: null,
+          });
+        }
+      }
+    }
+    // Section accessory Thumbnail
+    if (comp.accessory?.media?.url) {
+      const media = comp.accessory.media;
+      pushImage({
+        url: media.url,
+        proxyURL: media.proxyURL || media.url,
+        name: guessNameFromUrl(media.url),
+        contentType: media.contentType || '',
+        width: media.width || 0,
+        height: media.height || 0,
+        hintRole: 'avatar',
+      });
+    }
+    // Nested Container / ActionRow components
+    if (Array.isArray(comp.components)) {
+      collectImagesFromComponents(comp.components, pushImage);
+    }
+  }
+}
+
+function extractImagesFromSourceObject(src, pushImage) {
+  if (!src) return;
+
+  // 1) المرفقات المباشرة (Attachments)
+  const attachments = src.attachments
+    ? typeof src.attachments.values === 'function'
+      ? Array.from(src.attachments.values())
+      : Array.isArray(src.attachments)
+        ? src.attachments
+        : []
+    : [];
+  for (const att of attachments) {
+    if (!isImageAttachment(att)) continue;
+    pushImage({
+      url: att.url,
+      proxyURL: att.proxyURL || att.url,
+      name: att.name || guessNameFromUrl(att.url),
+      contentType: att.contentType || '',
+      width: att.width || 0,
+      height: att.height || 0,
+      hintRole: null,
+    });
+  }
+
+  // 2) مكونات Components V2 (MediaGallery / Container / Section)
+  if (Array.isArray(src.components) && src.components.length > 0) {
+    collectImagesFromComponents(src.components, pushImage);
+  }
+
+  // 3) الإمبدات (Embeds: صورة البنر/الأفاتار أو الثامبنيل — بدون أيقونة الهيدر/الفوتر)
+  if (Array.isArray(src.embeds) && src.embeds.length > 0) {
+    for (const embed of src.embeds) {
+      if (!embed) continue;
+      if (embed.image?.url) {
+        pushImage({
+          url: embed.image.url,
+          proxyURL: embed.image.proxyURL || embed.image.url,
+          name: guessNameFromUrl(embed.image.url),
+          contentType: '',
+          width: embed.image.width || 0,
+          height: embed.image.height || 0,
+          hintRole: 'banner',
+        });
+      }
+      if (embed.thumbnail?.url) {
+        pushImage({
+          url: embed.thumbnail.url,
+          proxyURL: embed.thumbnail.proxyURL || embed.thumbnail.url,
+          name: guessNameFromUrl(embed.thumbnail.url),
+          contentType: '',
+          width: embed.thumbnail.width || 0,
+          height: embed.thumbnail.height || 0,
+          hintRole: 'avatar',
+        });
+      }
+    }
+  }
+
+  // 4) روابط الصور المباشرة داخل النص (Content)
+  if (typeof src.content === 'string' && src.content.includes('http')) {
+    const matches = src.content.match(/https?:\/\/[^\s<>()]+/gi) || [];
+    for (const rawUrl of matches) {
+      const cleaned = rawUrl.replace(/[.,!?;:'"`]+$/, '');
+      if (!isLikelyImageUrl(cleaned)) continue;
+      pushImage({
+        url: cleaned,
+        proxyURL: cleaned,
+        name: guessNameFromUrl(cleaned),
+        contentType: '',
+        width: 0,
+        height: 0,
+        hintRole: cleaned.includes('/banners/')
+          ? 'banner'
+          : cleaned.includes('/avatars/')
+            ? 'avatar'
+            : null,
+      });
+    }
+  }
+}
+
+/**
+ * يستخرج كل الصور من الرسالة العادية ومن الرسائل المحوّلة (Discord Forwarded messageSnapshots)
+ * سواء كانت مرفقات أو إمبدات أو Components V2 أو روابط صور مباشرة.
+ */
+function extractImagesFromMessage(msg) {
+  if (!msg) return [];
+  const results = [];
+  const seen = new Set();
+
+  const pushImage = (item) => {
+    if (!item || !item.url) return;
+    const key = normalizeImageDedupKey(item.url);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    results.push(item);
+  };
+
+  // الرسالة نفسها
+  extractImagesFromSourceObject(msg, pushImage);
+
+  // الرسائل المحوّلة (Forward من الخاص أو أي روم آخر)
+  if (msg.messageSnapshots && typeof msg.messageSnapshots.values === 'function') {
+    for (const snapshot of msg.messageSnapshots.values()) {
+      extractImagesFromSourceObject(snapshot, pushImage);
+    }
+  }
+
+  return results;
+}
+
 function getAttachmentRole(att) {
-  const ratio = att.width && att.height ? att.width / att.height : 1;
-  return ratio >= 1.25 ? 'banner' : 'avatar';
+  if (att && att.width > 0 && att.height > 0) {
+    const ratio = att.width / att.height;
+    return ratio >= 1.25 ? 'banner' : 'avatar';
+  }
+  if (att?.hintRole === 'banner' || att?.hintRole === 'avatar') {
+    return att.hintRole;
+  }
+  return 'avatar';
 }
 
 /**
@@ -1053,7 +1338,7 @@ function getAttachmentRole(att) {
  * - عند إرسال صورة واحدة: إذا كانت عرضية (نسبة >= 1.25) توضع في البنر وإلا في الافاتار.
  */
 function classifyImageAttachments(attachments) {
-  const images = attachments.filter(isImageAttachment).slice(0, 2);
+  const images = attachments.slice(0, 2);
   if (images.length === 0) return { bannerAtt: null, avatarAtt: null };
 
   if (images.length === 1) {
@@ -1064,8 +1349,8 @@ function classifyImageAttachments(attachments) {
   }
 
   const [first, second] = images;
-  const r1 = first.width && first.height ? first.width / first.height : 1.5;
-  const r2 = second.width && second.height ? second.width / second.height : 1.0;
+  const r1 = first.width > 0 && first.height > 0 ? first.width / first.height : first.hintRole === 'banner' ? 1.8 : 1.0;
+  const r2 = second.width > 0 && second.height > 0 ? second.width / second.height : second.hintRole === 'banner' ? 1.8 : 1.0;
 
   return r1 >= r2
     ? { bannerAtt: first, avatarAtt: second }
@@ -1083,7 +1368,7 @@ function groupChannelImageMessages(messagesChronological, processedSet) {
   for (const msg of messagesChronological) {
     if (!msg || msg.author?.bot) continue;
     if (processedSet.has(msg.id)) continue;
-    const imgs = Array.from(msg.attachments.values()).filter(isImageAttachment);
+    const imgs = extractImagesFromMessage(msg);
     if (imgs.length === 0) continue;
     imageMessages.push({ msg, imgs });
   }
@@ -1311,6 +1596,64 @@ client.on('shardError', (err) => {
 
 // مخزن مؤقت لمدة 5 ثوانٍ لدمج الرسالة الفردية (افاتار) مع الرسالة التالية لها مباشرة (بنر)
 const pendingSingleUploads = new Map();
+// طابور تسلسلي لكل روم يمنع التضارب عند تحويل عدة رسائل متتالية بسرعة ويضمن عدم نسيان أي حذف
+const liveChannelQueues = new Map();
+
+function enqueueLiveChannelTask(channelId, taskFn) {
+  const prev = liveChannelQueues.get(channelId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(taskFn)
+    .catch((err) => {
+      console.error('[auto] خطأ أثناء تنفيذ مهمة النشر المباشر:', err);
+    });
+  liveChannelQueues.set(channelId, next);
+  return next;
+}
+
+async function deleteSourceMessagesReliably(channel, sourceMessages) {
+  if (!Array.isArray(sourceMessages) || sourceMessages.length === 0) return;
+
+  for (const m of sourceMessages) {
+    if (!m?.id) continue;
+    let deleted = false;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        if (attempt === 1 && typeof m.delete === 'function') {
+          await m.delete();
+        } else {
+          await channel.messages.delete(m.id);
+        }
+        deleted = true;
+        break;
+      } catch (delErr) {
+        const code = delErr?.code;
+        // 10008 = الرسالة محذوفة مسبقاً
+        if (code === 10008) {
+          deleted = true;
+          break;
+        }
+        // 50013 = البوت لا يملك صلاحية Manage Messages في الروم
+        if (code === 50013) {
+          console.error(
+            `[auto] ⚠️ تعذر حذف الرسالة ${m.id}: البوت يحتاج صلاحية Manage Messages (إدارة الرسائل) في هذا الروم.`
+          );
+          break;
+        }
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 600 * attempt));
+        } else {
+          console.warn(`[auto] تعذر حذف الرسالة ${m.id} بعد 3 محاولات:`, delErr?.message || delErr);
+        }
+      }
+    }
+
+    if (deleted) {
+      console.log(`[auto] تم حذف الرسالة المصدر (${m.id}) تلقائياً.`);
+    }
+  }
+}
 
 async function publishLivePair({ channel, bannerAtt, avatarAtt, executorId, sourceMessages }) {
   const job = await buildEmbedJob({
@@ -1322,16 +1665,15 @@ async function publishLivePair({ channel, bannerAtt, avatarAtt, executorId, sour
   const sentMsg = await channel.send(job.payload);
   markMessagesProcessed(sourceMessages.map((m) => m.id));
 
-  if (config.deleteSourceMessage === true) {
-    for (const m of sourceMessages) {
-      await m.delete().catch(() => {});
-    }
+  // حذف الرسائل الجديدة والمحوّلة دائماً بعد النشر (لا يمس رسائل !sync القديمة)
+  if (config.deleteSourceMessage !== false) {
+    await deleteSourceMessagesReliably(channel, sourceMessages);
   }
 
   upgradePermanentDownloadInBackground(sentMsg, job);
 }
 
-// الرصد التلقائي للروم المحدد + أوامر نصية سريعة (!sync و !stopsync)
+// الرصد التلقائي للروم المحدد (يدعم الصور المباشرة + الرسائل المحوّلة Forward من الخاص) + أوامر (!sync و !stopsync)
 client.on('messageCreate', async (message) => {
   try {
     if (!message.guild || message.author.bot) return;
@@ -1370,39 +1712,49 @@ client.on('messageCreate', async (message) => {
       return;
     }
 
-    const images = Array.from(message.attachments.values()).filter(isImageAttachment);
+    const images = extractImagesFromMessage(message);
     if (images.length === 0) return;
+
+    const isForwarded = Boolean(message.messageSnapshots && message.messageSnapshots.size > 0);
+    // التأكد من أبعاد الصور المستخرجة من الإمبدات أو الروابط قبل تصنيفها (افاتار أم بنر)
+    await Promise.all(images.slice(0, 2).map((img) => ensureImageDimensions(img)));
 
     const pairKey = `${message.channel.id}:${message.author.id}`;
 
-    // إذا أرسل المستخدم صورتين معاً في رسالة واحدة: نشر فوري
+    // إذا كانت الرسالة (العادية أو المحوّلة) تحتوي على صورتين معاً: نشر فوري وحذف فوري
     if (images.length >= 2) {
       const existing = pendingSingleUploads.get(pairKey);
       if (existing) {
         clearTimeout(existing.timer);
         pendingSingleUploads.delete(pairKey);
-        await publishLivePair({
-          channel: existing.channel,
-          bannerAtt: existing.role === 'banner' ? existing.att : null,
-          avatarAtt: existing.role === 'avatar' ? existing.att : null,
-          executorId: existing.message.author.id,
-          sourceMessages: [existing.message],
-        });
+        enqueueLiveChannelTask(existing.channel.id, () =>
+          publishLivePair({
+            channel: existing.channel,
+            bannerAtt: existing.role === 'banner' ? existing.att : null,
+            avatarAtt: existing.role === 'avatar' ? existing.att : null,
+            executorId: existing.message.author.id,
+            sourceMessages: [existing.message],
+          })
+        );
       }
 
       const { bannerAtt, avatarAtt } = classifyImageAttachments(images);
-      console.log(`[auto] استلام صورتين (بنر + افاتار) من ${message.author.tag}`);
-      await publishLivePair({
-        channel: message.channel,
-        bannerAtt,
-        avatarAtt,
-        executorId: message.author.id,
-        sourceMessages: [message],
-      });
+      console.log(
+        `[auto] استلام صورتين ${isForwarded ? '(رسالة محوّلة)' : '(مباشرة)'} من ${message.author.tag}`
+      );
+      enqueueLiveChannelTask(message.channel.id, () =>
+        publishLivePair({
+          channel: message.channel,
+          bannerAtt,
+          avatarAtt,
+          executorId: message.author.id,
+          sourceMessages: [message],
+        })
+      );
       return;
     }
 
-    // إذا أرسل صورة واحدة: ننتظر 5 ثوانٍ لو أرسل بعدها مباشرة الصورة المكملة (افاتار + بنر)
+    // إذا كانت الرسالة تحتوي على صورة واحدة: ننتظر 5 ثوانٍ لاحتمال وصول الصورة المكملة (افاتار + بنر)
     const currAtt = images[0];
     const currRole = getAttachmentRole(currAtt);
     const pending = pendingSingleUploads.get(pairKey);
@@ -1410,43 +1762,50 @@ client.on('messageCreate', async (message) => {
     if (pending && pending.role !== currRole) {
       clearTimeout(pending.timer);
       pendingSingleUploads.delete(pairKey);
-      console.log(`[auto] دمج رسالتين متتاليتين (افاتار + بنر) من ${message.author.tag}`);
-      await publishLivePair({
-        channel: message.channel,
-        bannerAtt: currRole === 'banner' ? currAtt : pending.att,
-        avatarAtt: currRole === 'avatar' ? currAtt : pending.att,
-        executorId: message.author.id,
-        sourceMessages: [pending.message, message],
-      });
+      console.log(
+        `[auto] دمج رسالتين متتاليتين ${isForwarded ? '(محوّلة)' : ''} (افاتار + بنر) من ${message.author.tag}`
+      );
+      enqueueLiveChannelTask(message.channel.id, () =>
+        publishLivePair({
+          channel: message.channel,
+          bannerAtt: currRole === 'banner' ? currAtt : pending.att,
+          avatarAtt: currRole === 'avatar' ? currAtt : pending.att,
+          executorId: message.author.id,
+          sourceMessages: [pending.message, message],
+        })
+      );
       return;
     }
 
     if (pending) {
       clearTimeout(pending.timer);
       pendingSingleUploads.delete(pairKey);
-      await publishLivePair({
-        channel: pending.channel,
-        bannerAtt: pending.role === 'banner' ? pending.att : null,
-        avatarAtt: pending.role === 'avatar' ? pending.att : null,
-        executorId: pending.message.author.id,
-        sourceMessages: [pending.message],
-      });
+      const prevPending = pending;
+      enqueueLiveChannelTask(prevPending.channel.id, () =>
+        publishLivePair({
+          channel: prevPending.channel,
+          bannerAtt: prevPending.role === 'banner' ? prevPending.att : null,
+          avatarAtt: prevPending.role === 'avatar' ? prevPending.att : null,
+          executorId: prevPending.message.author.id,
+          sourceMessages: [prevPending.message],
+        })
+      );
     }
 
-    const timer = setTimeout(async () => {
+    const timer = setTimeout(() => {
       pendingSingleUploads.delete(pairKey);
-      try {
-        console.log(`[auto] استلام ${currRole === 'banner' ? 'بنر' : 'افاتار'} من ${message.author.tag}`);
-        await publishLivePair({
+      console.log(
+        `[auto] استلام ${currRole === 'banner' ? 'بنر' : 'افاتار'} ${isForwarded ? '(رسالة محوّلة)' : ''} من ${message.author.tag}`
+      );
+      enqueueLiveChannelTask(message.channel.id, () =>
+        publishLivePair({
           channel: message.channel,
           bannerAtt: currRole === 'banner' ? currAtt : null,
           avatarAtt: currRole === 'avatar' ? currAtt : null,
           executorId: message.author.id,
           sourceMessages: [message],
-        });
-      } catch (timerErr) {
-        console.error('[auto] خطأ في نشر الصورة الفردية:', timerErr);
-      }
+        })
+      );
     }, 5000);
 
     pendingSingleUploads.set(pairKey, {
