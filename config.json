@@ -24,7 +24,7 @@
     "avatarPrefix": "افاتار برق"
   },
   "gif": {
-    "maxWidth": 480,
+    "maxWidth": 600,
     "maxFrames": 28
   },
   "template": {
