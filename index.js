@@ -3,6 +3,7 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import {
   ActionRowBuilder,
   AttachmentBuilder,
@@ -2123,6 +2124,160 @@ function startTelegramPoller() {
   }, intervalMs);
 }
 
+let zipBlastState = { running: false, stopRequested: false };
+
+function parseZipImageEntries(zipBuf) {
+  if (!zipBuf || zipBuf.length < 22) return [];
+
+  // البحث عن End of Central Directory (0x06054b50) من نهاية الملف
+  let eocdOffset = -1;
+  const minPos = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minPos; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return [];
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  const entries = [];
+  let pos = cdOffset;
+
+  for (let i = 0; i < totalEntries && pos + 46 <= zipBuf.length; i++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compSize = zipBuf.readUInt32LE(pos + 20);
+    const uncompSize = zipBuf.readUInt32LE(pos + 24);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const rawName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    const baseName = rawName.split('/').pop() || '';
+    const lowerPath = rawName.toLowerCase();
+    const lowerBase = baseName.toLowerCase();
+
+    if (
+      !baseName ||
+      rawName.endsWith('/') ||
+      lowerPath.includes('__macosx/') ||
+      lowerBase.startsWith('._') ||
+      lowerBase.includes('_thumb.') ||
+      uncompSize <= 0 ||
+      uncompSize > 9_500_000 ||
+      (method !== 0 && method !== 8)
+    ) {
+      continue;
+    }
+
+    if (!/\.(png|jpe?g|jfif|webp|gif)$/i.test(lowerBase)) continue;
+
+    entries.push({
+      rawName,
+      baseName,
+      method,
+      compSize,
+      uncompSize,
+      localHeaderOffset,
+    });
+  }
+
+  entries.sort((a, b) => a.rawName.localeCompare(b.rawName, undefined, { numeric: true }));
+  return entries;
+}
+
+function inflateZipEntry(zipBuf, entry) {
+  const lh = entry.localHeaderOffset;
+  if (lh + 30 > zipBuf.length || zipBuf.readUInt32LE(lh) !== 0x04034b50) return null;
+  const lNameLen = zipBuf.readUInt16LE(lh + 26);
+  const lExtraLen = zipBuf.readUInt16LE(lh + 28);
+  const dataStart = lh + 30 + lNameLen + lExtraLen;
+  if (dataStart + entry.compSize > zipBuf.length) return null;
+
+  const slice = zipBuf.subarray(dataStart, dataStart + entry.compSize);
+  if (entry.method === 0) return Buffer.from(slice);
+  if (entry.method === 8) return zlib.inflateRawSync(slice);
+  return null;
+}
+
+function normalizeDirectZipDownloadUrl(rawUrl) {
+  const cleaned = rawUrl.trim().replace(/^<|>$/g, '');
+  // دعم روابط Google Drive المباشرة تلقائياً
+  const gdrive = cleaned.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+  if (gdrive) {
+    return `https://drive.google.com/uc?export=download&id=${gdrive[1]}`;
+  }
+  return cleaned;
+}
+
+async function runZipWallpaperBlast(targetChannel, zipUrl, sourceMessage = null) {
+  if (zipBlastState.running) {
+    return { alreadyRunning: true, sent: 0, total: 0 };
+  }
+
+  zipBlastState = { running: true, stopRequested: false };
+  let sent = 0;
+  let failed = 0;
+
+  try {
+    const downloadUrl = normalizeDirectZipDownloadUrl(zipUrl);
+    console.log(`[zip-blast] جاري تحميل ملف الصور من: ${downloadUrl}`);
+    const zipBuf = await fetchBuffer(downloadUrl, 60000);
+    const entries = parseZipImageEntries(zipBuf);
+
+    if (entries.length === 0) {
+      return {
+        ok: false,
+        error: 'ما لقيت صور صالحة داخل ملف الـ ZIP (تأكد أنه ملف `.zip` حقيقي ويحتوي على صور PNG/JPG/WebP/GIF).',
+        sent: 0,
+        total: 0,
+      };
+    }
+
+    // حذف رسالة رفع ملف الـ ZIP الأصلية في الروم لتبقى الخلفيات نظيفة فقط
+    if (sourceMessage) {
+      await deleteSourceMessagesReliably(sourceMessage.channel, [sourceMessage]);
+    }
+
+    console.log(`[zip-blast] تم العثور على ${entries.length} صورة جاهزة للنشر في الروم ${targetChannel.id}...`);
+
+    for (let i = 0; i < entries.length; i++) {
+      if (zipBlastState.stopRequested) {
+        console.log(`[zip-blast] تم إيقاف النشر يدوياً عند ${sent}/${entries.length}.`);
+        break;
+      }
+
+      const entry = entries[i];
+      try {
+        const imgData = inflateZipEntry(zipBuf, entry);
+        if (!imgData || imgData.length === 0) continue;
+        const safeExt = (entry.baseName.split('.').pop() || 'jpg').toLowerCase().replace('jfif', 'jpg');
+        const att = new AttachmentBuilder(imgData, { name: `wallpaper-${i + 1}.${safeExt}` });
+        await targetChannel.send({ files: [att] });
+        sent += 1;
+      } catch (imgErr) {
+        failed += 1;
+        console.warn(`[zip-blast] تعذر نشر الصورة ${entry.baseName}:`, imgErr.message);
+      }
+
+      await new Promise((r) => setTimeout(r, 1100));
+    }
+
+    console.log(`[zip-blast] اكتمل نشر الخلفيات: نجح ${sent} من ${entries.length} (فشل ${failed}).`);
+    return { ok: true, alreadyRunning: false, sent, total: entries.length, failed, stopped: zipBlastState.stopRequested };
+  } catch (err) {
+    console.error('[zip-blast] خطأ أثناء معالجة ملف ZIP:', err.message);
+    return { ok: false, error: `تعذر تحميل أو فك ملف الـ ZIP: ${err.message}`, sent, total: 0 };
+  } finally {
+    zipBlastState.running = false;
+    zipBlastState.stopRequested = false;
+  }
+}
+
 async function clearAllSlashCommands() {
   const clientId = client.application?.id || client.user.id;
   const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
@@ -2265,6 +2420,62 @@ client.on('messageCreate', async (message) => {
 
     const rawText = (message.content || '').trim();
     const text = rawText.toLowerCase();
+
+    // إيقاف نشر ملف ZIP الجاري
+    if (text === '!zipstop') {
+      if (zipBlastState.running) {
+        zipBlastState.stopRequested = true;
+        await message.react('🛑').catch(() => {});
+      }
+      return;
+    }
+
+    // نشر كل الصور من ملف ZIP مرفق أو رابط (!zip https://... أو رفع .zip مباشرة في روم الخلفيات 1567005961527500840)
+    const wallpaperRoomId = getTelegramBridgeConfig().discordChannelId || '1567005961527500840';
+    const zipAttachment = Array.from(message.attachments.values()).find(
+      (a) =>
+        (a.name && a.name.toLowerCase().endsWith('.zip')) ||
+        (a.contentType && a.contentType.toLowerCase().includes('zip'))
+    );
+
+    if (
+      text.startsWith('!zip ') ||
+      text === '!zip' ||
+      (zipAttachment && message.channel.id === wallpaperRoomId)
+    ) {
+      if (zipBlastState.running) {
+        await message.react('⏳').catch(() => {});
+        return;
+      }
+
+      const urlArg = text.startsWith('!zip ') ? rawText.slice(5).trim() : '';
+      const zipUrl = zipAttachment?.url || (urlArg.startsWith('http') ? urlArg : '');
+      if (!zipUrl) {
+        await message.reply(
+          `ارفع ملف \`.zip\` مباشرة في <#${wallpaperRoomId}> أو اكتب:\n\`!zip https://رابط-ملف-الصور.zip\``
+        );
+        return;
+      }
+
+      const targetChannel =
+        (await client.channels.fetch(wallpaperRoomId).catch(() => null)) || message.channel;
+
+      await message.react('⚡').catch(() => {});
+      const shouldDeleteSource = message.channel.id === wallpaperRoomId;
+      const result = await runZipWallpaperBlast(
+        targetChannel,
+        zipUrl,
+        shouldDeleteSource ? message : null
+      );
+      if (result.ok === false) {
+        await message.channel.send(result.error).catch(() => {});
+        return;
+      }
+      if (!shouldDeleteSource) {
+        await message.react(result.sent > 0 ? '✅' : 'ℹ️').catch(() => {});
+      }
+      return;
+    }
 
     // أوامر جسر تلقرام السريعة (!tgset و !tgsync و !tgstop)
     if (text === '!tgstop') {
