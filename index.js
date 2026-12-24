@@ -178,9 +178,9 @@ function readPostsDb() {
   }
 }
 
-function savePostRecord(postId, files) {
+function savePostRecord(postId, files, extra = {}) {
   const db = readPostsDb();
-  db[postId] = { createdAt: Date.now(), files };
+  db[postId] = { createdAt: Date.now(), files, ...extra };
   fs.writeFileSync(POSTS_DB_PATH, JSON.stringify(db, null, 2));
 }
 
@@ -934,6 +934,7 @@ function extractUtf8ZipBuffer(buf) {
 
 function encodePermanentToken(url) {
   if (!url) return '';
+  if (url.startsWith('d:')) return url;
   if (url.startsWith('https://u.pone.rs/')) {
     return `r:${url.slice('https://u.pone.rs/'.length)}`;
   }
@@ -958,96 +959,190 @@ function decodePermanentToken(token) {
   return null;
 }
 
-async function uploadPermanentFile(buffer, filename, mimeType) {
-  // 1) pone.rs — استضافة دائمة وسريعة وتعيد رابط .zip مباشر (Content-Type: application/zip)
-  try {
-    const form = new FormData();
-    form.append('files[]', new Blob([buffer], { type: mimeType }), filename);
-    const res = await fetch('https://pone.rs/upload.php', {
-      method: 'POST',
-      body: form,
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const url = json?.files?.[0]?.url;
-      if (typeof url === 'string' && url.startsWith('https://')) {
-        console.log(`[zip] تم رفع رابط التحميل المباشر الدائم (pone.rs): ${url}`);
-        return url;
-      }
-    }
-  } catch (err) {
-    console.warn('[zip] تعذر الرفع على pone.rs:', err.message);
+function parseVaultToken(token) {
+  if (!token || !token.startsWith('d:')) return null;
+  const parts = token.slice(2).split(':');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  return { channelId: parts[0], messageId: parts[1] };
+}
+
+const vaultChannelCache = new Map();
+
+async function getOrCreateVaultChannel(targetChannel) {
+  if (!targetChannel?.guild) return null;
+  const guild = targetChannel.guild;
+
+  const cachedId = vaultChannelCache.get(guild.id);
+  if (cachedId) {
+    const existing =
+      guild.channels.cache.get(cachedId) ||
+      (await client.channels.fetch(cachedId).catch(() => null));
+    if (existing && existing.isTextBased?.()) return existing;
+    vaultChannelCache.delete(guild.id);
   }
 
-  // 2) catbox.moe — استضافة دائمة بديلة
-  try {
-    const form = new FormData();
-    form.append('reqtype', 'fileupload');
-    form.append('fileToUpload', new Blob([buffer], { type: mimeType }), filename);
-    const res = await fetch('https://catbox.moe/user/api.php', {
-      method: 'POST',
-      body: form,
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(7000),
-    });
-    if (res.ok) {
-      const url = (await res.text()).trim();
-      if (url.startsWith('https://')) {
-        console.log(`[zip] تم رفع رابط التحميل المباشر الدائم (catbox): ${url}`);
-        return url;
-      }
+  const settings = readSettingsDb();
+  const savedVaultId =
+    (process.env.VAULT_CHANNEL_ID || '').trim() || settings.vaultChannels?.[guild.id] || '';
+  if (savedVaultId) {
+    const ch =
+      guild.channels.cache.get(savedVaultId) ||
+      (await client.channels.fetch(savedVaultId).catch(() => null));
+    if (ch && ch.isTextBased?.()) {
+      vaultChannelCache.set(guild.id, ch.id);
+      return ch;
     }
-  } catch (err) {
-    console.warn('[zip] تعذر الرفع على catbox:', err.message);
   }
 
-  // 3) put.icu — رابط .zip مباشر فوري (application/zip)
+  // البحث عن روم مخزن برق إذا كان موجوداً مسبقاً في السيرفر
+  const existingByName = guild.channels.cache.find(
+    (c) =>
+      c.type === ChannelType.GuildText &&
+      (c.name === 'مخزن-برق' || c.name === 'barq-vault')
+  );
+  if (existingByName) {
+    vaultChannelCache.set(guild.id, existingByName.id);
+    const nextSettings = readSettingsDb();
+    nextSettings.vaultChannels = { ...(nextSettings.vaultChannels || {}), [guild.id]: existingByName.id };
+    saveSettingsDb(nextSettings);
+    return existingByName;
+  }
+
+  // إنشاء روم مخفي خاص بالبوت فقط لتخزين ملفات التحميل والمعاينة بشكل دائم لا ينتهي أبداً
   try {
-    const res = await fetch('https://put.icu/upload/', {
-      method: 'PUT',
-      body: buffer,
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': mimeType,
+    const botId = client.user?.id;
+    const overwrites = [
+      {
+        id: guild.roles.everyone.id,
+        deny: [PermissionFlagsBits.ViewChannel],
       },
-      signal: AbortSignal.timeout(7000),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const url = json?.direct_url;
-      if (typeof url === 'string' && url.startsWith('https://')) {
-        console.log(`[zip] تم رفع رابط التحميل المباشر (put.icu): ${url}`);
-        return url;
-      }
+    ];
+    if (botId) {
+      overwrites.push({
+        id: botId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.ReadMessageHistory,
+        ],
+      });
     }
-  } catch (err) {
-    console.warn('[zip] تعذر الرفع على put.icu:', err.message);
+    const created = await guild.channels.create({
+      name: 'مخزن-برق',
+      type: ChannelType.GuildText,
+      topic: 'مخزن تلقائي دائم لملفات بوت برق (لا تحذف هذا الروم لكي تبقى أزرار التحميل والمعاينة شغالة للأبد)',
+      permissionOverwrites: overwrites,
+    });
+    vaultChannelCache.set(guild.id, created.id);
+    const nextSettings = readSettingsDb();
+    nextSettings.vaultChannels = { ...(nextSettings.vaultChannels || {}), [guild.id]: created.id };
+    saveSettingsDb(nextSettings);
+    console.log(`[vault] تم إنشاء روم التخزين الدائم المخفي تلقائياً: ${created.name} (${created.id})`);
+    return created;
+  } catch (createErr) {
+    console.warn('[vault] تعذر إنشاء روم مخفي، سيتم تجربة ثريد خاص:', createErr.message);
   }
 
-  // 4) pomf2.lain.la — احتياطي أخير
+  // احتياطي: ثريد خاص داخل نفس الروم إذا لم يملك البوت صلاحية ManageChannels
   try {
-    const form = new FormData();
-    form.append('files[]', new Blob([buffer], { type: mimeType }), filename);
-    const res = await fetch('https://pomf2.lain.la/upload.php', {
-      method: 'POST',
-      body: form,
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const url = json?.files?.[0]?.url;
-      if (typeof url === 'string' && url.startsWith('https://')) {
-        console.log(`[zip] تم رفع رابط التحميل المباشر (pomf2): ${url}`);
-        return url;
+    if (typeof targetChannel.threads?.create === 'function') {
+      const activeThreads = await targetChannel.threads.fetchActive().catch(() => null);
+      const foundThread = activeThreads?.threads?.find(
+        (t) => t.name === 'مخزن-برق' || t.name === 'barq-vault'
+      );
+      if (foundThread) {
+        vaultChannelCache.set(guild.id, foundThread.id);
+        return foundThread;
       }
+      const createdThread = await targetChannel.threads.create({
+        name: 'مخزن-برق',
+        type: ChannelType.PrivateThread,
+        invitable: false,
+      });
+      vaultChannelCache.set(guild.id, createdThread.id);
+      const nextSettings = readSettingsDb();
+      nextSettings.vaultChannels = { ...(nextSettings.vaultChannels || {}), [guild.id]: createdThread.id };
+      saveSettingsDb(nextSettings);
+      console.log(`[vault] تم إنشاء ثريد التخزين الدائم المخفي: ${createdThread.id}`);
+      return createdThread;
     }
-  } catch (err) {
-    console.warn('[zip] تعذر الرفع على pomf2:', err.message);
+  } catch (threadErr) {
+    console.warn('[vault] تعذر إنشاء ثريد التخزين الخاص:', threadErr.message);
   }
 
+  return null;
+}
+
+async function uploadPackToDiscordVault(targetChannel, zipBuffer, postId) {
+  if (!targetChannel || !zipBuffer || zipBuffer.length === 0) return null;
+  try {
+    const vaultChannel = await getOrCreateVaultChannel(targetChannel);
+    if (!vaultChannel) return null;
+    const msg = await vaultChannel.send({
+      content: `pack:${postId}`,
+      files: [new AttachmentBuilder(zipBuffer, { name: `barq-${postId}.zip` })],
+      allowedMentions: { parse: [] },
+    });
+    const token = `d:${vaultChannel.id}:${msg.id}`;
+    console.log(`[vault] تم حفظ النسخة الدائمة داخل ديسكورد (${token})`);
+    return token;
+  } catch (err) {
+    console.warn('[vault] تعذر الحفظ في مخزن ديسكورد:', err.message);
+    return null;
+  }
+}
+
+async function fetchPackFromDiscordVault(vaultToken) {
+  const parsed = parseVaultToken(vaultToken);
+  if (!parsed) return null;
+  try {
+    const ch =
+      client.channels.cache.get(parsed.channelId) ||
+      (await client.channels.fetch(parsed.channelId).catch(() => null));
+    if (!ch || !ch.isTextBased?.()) return null;
+    const msg = await ch.messages.fetch(parsed.messageId).catch(() => null);
+    if (!msg) return null;
+    const att = Array.from(msg.attachments.values()).find((a) =>
+      (a.name || '').toLowerCase().endsWith('.zip')
+    ) || Array.from(msg.attachments.values())[0];
+    if (!att?.url) return null;
+    return await fetchBuffer(att.url, 20000);
+  } catch (err) {
+    console.warn('[vault] تعذر استرجاع الحزمة من مخزن ديسكورد:', err.message);
+    return null;
+  }
+}
+
+function extractFreshPreviewAttachmentUrl(message) {
+  if (!message) return null;
+  const directAtt = Array.from(message.attachments?.values?.() || []).find((a) =>
+    /\.(png|gif|jpe?g|webp)$/i.test(a.name || '') || (a.contentType || '').startsWith('image/')
+  );
+  if (directAtt?.url) {
+    return { url: directAtt.url, name: directAtt.name || 'barq-preview.png' };
+  }
+  const comps = Array.isArray(message.components) ? message.components : [];
+  for (const c of comps) {
+    const json = typeof c?.toJSON === 'function' ? c.toJSON() : c;
+    const stack = [json];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node.items)) {
+        for (const item of node.items) {
+          const url = item?.media?.url || item?.media?.proxy_url;
+          if (typeof url === 'string' && url.startsWith('http')) {
+            const isGif = /\.gif(\?|$)/i.test(url);
+            return { url, name: isGif ? 'barq-preview.gif' : 'barq-preview.png' };
+          }
+        }
+      }
+      if (Array.isArray(node.components)) {
+        for (const child of node.components) stack.push(child);
+      }
+    }
+  }
   return null;
 }
 
@@ -1059,7 +1154,7 @@ async function getTemplateImage() {
   return cachedTemplateImg;
 }
 
-function buildComponents({ previewUrl, executorId, postId, permanentZipUrl = null }) {
+function buildComponents({ previewUrl, executorId, postId, vaultToken = null }) {
   const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
   const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
 
@@ -1088,17 +1183,15 @@ function buildComponents({ previewUrl, executorId, postId, permanentZipUrl = nul
   const downloadEmoji = config.button?.downloadEmoji || '💾';
   const previewLabel = config.button?.previewLabel || 'معاينة';
 
-  const downloadButton = permanentZipUrl
-    ? new ButtonBuilder()
-        .setEmoji(downloadEmoji)
-        .setStyle(ButtonStyle.Link)
-        .setURL(permanentZipUrl)
-    : new ButtonBuilder()
-        .setCustomId(`barq_dl:${postId}`)
-        .setEmoji(downloadEmoji)
-        .setStyle(ButtonStyle.Secondary);
+  const packToken = encodePermanentToken(vaultToken);
+  const candidateDownloadId = packToken ? `barq_dl:${postId}|${packToken}` : `barq_dl:${postId}`;
+  const downloadCustomId = candidateDownloadId.length <= 100 ? candidateDownloadId : `barq_dl:${postId}`;
 
-  const packToken = encodePermanentToken(permanentZipUrl);
+  const downloadButton = new ButtonBuilder()
+    .setCustomId(downloadCustomId)
+    .setEmoji(downloadEmoji)
+    .setStyle(ButtonStyle.Secondary);
+
   const candidatePreviewId = packToken ? `barq_pv:${postId}|${packToken}` : `barq_pv:${postId}`;
   const previewCustomId = candidatePreviewId.length <= 100 ? candidatePreviewId : `barq_pv:${postId}`;
 
@@ -1111,7 +1204,7 @@ function buildComponents({ previewUrl, executorId, postId, permanentZipUrl = nul
   return [container, row];
 }
 
-async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
+async function buildEmbedJob({ bannerAtt, avatarAtt, executorId, channel = null }) {
   const startedAt = Date.now();
   const postId = crypto.randomBytes(6).toString('hex');
   const postFolder = path.join(UPLOADS_DIR, postId);
@@ -1164,12 +1257,16 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
     avatarData = { buffer: result.buffer, animated, img: result.img };
   }
 
-  savePostRecord(postId, savedFiles);
+  const zipBuffer = rawEntries.length > 0 ? createUtf8ZipBuffer(rawEntries) : null;
+  const localZipFile = zipBuffer ? path.join(postFolder, 'barq-pack.zip') : null;
+  if (zipBuffer && localZipFile) {
+    fs.writeFileSync(localZipFile, zipBuffer);
+  }
 
-  // نرفع ملف التحميل المباشر (.zip) بالتوازي مع تركيب القالب ليكون زر 💾 رابط تحميل مباشر من أول لحظة!
-  const zipUploadPromise =
-    rawEntries.length > 0
-      ? uploadPermanentFile(createUtf8ZipBuffer(rawEntries), 'barq-pack.zip', 'application/zip')
+  // حفظ النسخة الدائمة داخل مخزن ديسكورد المخفي بالتوازي مع تركيب القالب (لا ينتهي أبداً ولا يرجّع 404!)
+  const vaultUploadPromise =
+    zipBuffer && channel
+      ? uploadPackToDiscordVault(channel, zipBuffer, postId)
       : Promise.resolve(null);
 
   const tplImg = await getTemplateImage();
@@ -1235,7 +1332,11 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
     previewFilename = 'barq-preview.png';
   }
 
-  const permanentZipUrl = await zipUploadPromise;
+  const vaultToken = await vaultUploadPromise;
+  savePostRecord(postId, savedFiles, {
+    zipFile: localZipFile,
+    vaultToken: vaultToken || null,
+  });
 
   const previewAttachment = new AttachmentBuilder(previewBuffer, {
     name: previewFilename,
@@ -1247,16 +1348,16 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
       previewUrl: `attachment://${previewFilename}`,
       executorId,
       postId,
-      permanentZipUrl,
+      vaultToken,
     }),
     files: [previewAttachment],
     allowedMentions: { parse: [] },
   };
 
   console.log(
-    `[avt] تم تجهيز القالب خلال ${Date.now() - startedAt}ms (التحميل المباشر: ${permanentZipUrl ? 'جاهز' : 'احتياطي'})`
+    `[avt] تم تجهيز القالب خلال ${Date.now() - startedAt}ms (المخزن الدائم: ${vaultToken ? 'ديسكورد ✅' : 'محلي'})`
   );
-  return { payload, postId, previewFilename, executorId, rawEntries, permanentZipUrl };
+  return { payload, postId, previewFilename, executorId, rawEntries, vaultToken };
 }
 
 const client = new Client({
@@ -1761,41 +1862,11 @@ function groupChannelImageMessages(messagesChronological, processedSet) {
   return groups;
 }
 
-async function upgradePermanentDownloadNow(sentMsg, job) {
-  // إذا كان رابط التحميل المباشر مدمجاً بالفعل قبل الإرسال فلا حاجة لأي تعديل!
-  if (job.permanentZipUrl) return;
-  if (!job.rawEntries || job.rawEntries.length === 0) return;
-  try {
-    const zipBuffer = createUtf8ZipBuffer(job.rawEntries);
-    const permanentZipUrl = await uploadPermanentFile(
-      zipBuffer,
-      'barq-pack.zip',
-      'application/zip'
-    );
-    if (!permanentZipUrl) return;
-
-    await sentMsg.edit({
-      flags: MessageFlags.IsComponentsV2,
-      components: buildComponents({
-        previewUrl: `attachment://${job.previewFilename}`,
-        executorId: job.executorId,
-        postId: job.postId,
-        permanentZipUrl,
-      }),
-      attachments: Array.from(sentMsg.attachments.values()),
-      allowedMentions: { parse: [] },
-    });
-    console.log(`[avt] تم ترقية زر التحميل الدائم بنجاح (${job.postId})`);
-  } catch (bgErr) {
-    console.warn('[avt] تعذر ترقية الرابط الدائم:', bgErr.message);
-  }
+async function upgradePermanentDownloadNow() {
+  // التخزين الدائم يتم الآن مباشرة في مخزن ديسكورد قبل الإرسال — لا حاجة لأي روابط خارجية قد تنتهي
 }
 
-function upgradePermanentDownloadInBackground(sentMsg, job) {
-  if (job.permanentZipUrl) return;
-  if (!job.rawEntries || job.rawEntries.length === 0) return;
-  upgradePermanentDownloadNow(sentMsg, job).catch(() => {});
-}
+function upgradePermanentDownloadInBackground() {}
 
 let activeSyncState = { running: false, stopRequested: false };
 
@@ -1858,10 +1929,9 @@ async function runChannelBatchSync(channel, maxEmbeds = null) {
           bannerAtt: g.bannerAtt,
           avatarAtt: g.avatarAtt,
           executorId: g.executorId,
+          channel,
         });
-        const sentMsg = await channel.send(job.payload);
-        // ترقية زر التحميل الدائم بالتسلسل للحفاظ على استقرار الرام (256MB)
-        await upgradePermanentDownloadNow(sentMsg, job);
+        await channel.send(job.payload);
         markMessagesProcessed(g.sourceIds);
         created += 1;
       } catch (itemErr) {
@@ -2126,36 +2196,12 @@ function startTelegramPoller() {
 }
 
 function cleanupTempFilesOnStartup() {
-  // تنظيف أي ملفات ZIP مؤقتة قديمة في /tmp لتحرير مساحة الاستضافة فوراً
+  // تنظيف ملفات ZIP المؤقتة القديمة في /tmp فقط (لا نحذف data/uploads أبداً حتى تبقى ملفات التحميل والمعاينة محفوظة)
   try {
     const tmpDir = os.tmpdir();
     for (const name of fs.readdirSync(tmpDir)) {
       if (name.startsWith('barq-zip-') && name.endsWith('.zip')) {
         fs.unlinkSync(path.join(tmpDir, name));
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  // الاحتفاظ بآخر 25 منشور محلي فقط (الباقي محفوظ بروابط دائمة في زر المعاينة) لتفادي امتلاء قرص الاستضافة
-  try {
-    if (fs.existsSync(UPLOADS_DIR)) {
-      const dirs = fs
-        .readdirSync(UPLOADS_DIR)
-        .map((name) => {
-          const full = path.join(UPLOADS_DIR, name);
-          try {
-            return { full, mtime: fs.statSync(full).mtimeMs };
-          } catch {
-            return null;
-          }
-        })
-        .filter(Boolean)
-        .sort((a, b) => b.mtime - a.mtime);
-
-      for (const old of dirs.slice(25)) {
-        fs.rmSync(old.full, { recursive: true, force: true });
       }
     }
   } catch {
@@ -2674,17 +2720,16 @@ async function publishLivePair({ channel, bannerAtt, avatarAtt, executorId, sour
     bannerAtt,
     avatarAtt,
     executorId,
+    channel,
   });
 
-  const sentMsg = await channel.send(job.payload);
+  await channel.send(job.payload);
   markMessagesProcessed(sourceMessages.map((m) => m.id));
 
   // حذف الرسائل الجديدة والمحوّلة دائماً بعد النشر (لا يمس رسائل !sync القديمة)
   if (config.deleteSourceMessage !== false) {
     await deleteSourceMessagesReliably(channel, sourceMessages);
   }
-
-  upgradePermanentDownloadInBackground(sentMsg, job);
 }
 
 // الرصد التلقائي وأوامر البوت مقصورة حصرياً على صاحب السيرفر أو رتبة 1097800649854431302
@@ -2989,30 +3034,80 @@ client.on('interactionCreate', async (interaction) => {
       interaction.isButton() &&
       (interaction.customId.startsWith('barq_pv:') || interaction.customId.startsWith('barq_dl:'))
     ) {
+      const isDownload = interaction.customId.startsWith('barq_dl:');
       const payloadPart = interaction.customId.slice(interaction.customId.indexOf(':') + 1);
       const [postId, packToken] = payloadPart.split('|');
 
       const db = readPostsDb();
       const record = db[postId];
-      const localAttachments =
+      const existingLocalFiles =
         record && Array.isArray(record.files)
-          ? record.files
-              .filter((f) => fs.existsSync(f.localFile))
-              .map((f) => new AttachmentBuilder(f.localFile, { name: f.renamedName }))
+          ? record.files.filter((f) => fs.existsSync(f.localFile))
           : [];
 
-      if (localAttachments.length > 0) {
+      // 1) إذا كانت الملفات موجودة محلياً على القرص -> رد فوري
+      if (isDownload) {
+        if (record?.zipFile && fs.existsSync(record.zipFile)) {
+          await interaction.reply({
+            files: [new AttachmentBuilder(record.zipFile, { name: `barq-${postId}.zip` })],
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        if (existingLocalFiles.length > 0) {
+          const zipBuf = createUtf8ZipBuffer(
+            existingLocalFiles.map((f) => ({
+              name: f.renamedName,
+              data: fs.readFileSync(f.localFile),
+            }))
+          );
+          await interaction.reply({
+            files: [new AttachmentBuilder(zipBuf, { name: `barq-${postId}.zip` })],
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+      } else if (existingLocalFiles.length > 0) {
         await interaction.reply({
-          files: localAttachments,
+          files: existingLocalFiles.map(
+            (f) => new AttachmentBuilder(f.localFile, { name: f.renamedName })
+          ),
           flags: MessageFlags.Ephemeral,
         });
         return;
       }
 
-      const fallbackZipUrl = decodePermanentToken(packToken);
-      if (fallbackZipUrl) {
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        const zipBuf = await fetchBuffer(fallbackZipUrl, 15000);
+      // 2) استرجاع الحزمة من مخزن ديسكورد الدائم (لا ينتهي أبداً ولا يعطي 404)
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      const vaultToken =
+        (packToken && packToken.startsWith('d:') ? packToken : null) ||
+        (record?.vaultToken && record.vaultToken.startsWith('d:') ? record.vaultToken : null);
+
+      let zipBuf = null;
+      if (vaultToken) {
+        zipBuf = await fetchPackFromDiscordVault(vaultToken);
+      }
+
+      // 3) محاولة استرجاع الروابط الخارجية القديمة (إن لم تُحذف بعد)
+      if (!zipBuf) {
+        const legacyUrl = decodePermanentToken(packToken);
+        if (legacyUrl) {
+          try {
+            zipBuf = await fetchBuffer(legacyUrl, 12000);
+          } catch {
+            zipBuf = null;
+          }
+        }
+      }
+
+      if (zipBuf && zipBuf.length > 0) {
+        if (isDownload) {
+          await interaction.editReply({
+            files: [new AttachmentBuilder(zipBuf, { name: `barq-${postId}.zip` })],
+          });
+          return;
+        }
         const extracted = extractUtf8ZipBuffer(zipBuf);
         if (extracted.length > 0) {
           const restoredAttachments = extracted.map(
@@ -3021,13 +3116,26 @@ client.on('interactionCreate', async (interaction) => {
           await interaction.editReply({ files: restoredAttachments });
           return;
         }
-        await interaction.editReply({ content: 'الملفات غير متوفرة.' });
-        return;
       }
 
-      await interaction.reply({
-        content: 'الملفات غير متوفرة.',
-        flags: MessageFlags.Ephemeral,
+      // 4) حل احتياطي نظيف للمنشورات القديمة جداً التي انتهى رابطها من الموقع الخارجي (بدون خطأ 404!)
+      const freshPreview = extractFreshPreviewAttachmentUrl(interaction.message);
+      if (freshPreview?.url) {
+        try {
+          const previewBuf = await fetchBuffer(freshPreview.url, 15000);
+          await interaction.editReply({
+            content:
+              '⚠️ هذا المنشور قديم وانحذف ملفه من موقع الرفع الخارجي السابق — هذه صورة القالب المحفوظة، والمنشورات الجديدة صارت محفوظة دائماً داخل ديسكورد ولن تنتهي أبداً.',
+            files: [new AttachmentBuilder(previewBuf, { name: freshPreview.name })],
+          });
+          return;
+        } catch {
+          // ننتقل للرسالة النظيفة
+        }
+      }
+
+      await interaction.editReply({
+        content: 'ملفات هذا المنشور القديم لم تعد متوفرة على موقع الرفع السابق، والمنشورات الجديدة صارت محفوظة دائماً داخل ديسكورد.',
       });
     }
   } catch (err) {
