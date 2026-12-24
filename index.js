@@ -5,8 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import {
   ActionRowBuilder,
   AttachmentBuilder,
@@ -2127,10 +2125,67 @@ function startTelegramPoller() {
   }, intervalMs);
 }
 
+function cleanupTempFilesOnStartup() {
+  // تنظيف أي ملفات ZIP مؤقتة قديمة في /tmp لتحرير مساحة الاستضافة فوراً
+  try {
+    const tmpDir = os.tmpdir();
+    for (const name of fs.readdirSync(tmpDir)) {
+      if (name.startsWith('barq-zip-') && name.endsWith('.zip')) {
+        fs.unlinkSync(path.join(tmpDir, name));
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // الاحتفاظ بآخر 25 منشور محلي فقط (الباقي محفوظ بروابط دائمة في زر المعاينة) لتفادي امتلاء قرص الاستضافة
+  try {
+    if (fs.existsSync(UPLOADS_DIR)) {
+      const dirs = fs
+        .readdirSync(UPLOADS_DIR)
+        .map((name) => {
+          const full = path.join(UPLOADS_DIR, name);
+          try {
+            return { full, mtime: fs.statSync(full).mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtime - a.mtime);
+
+      for (const old of dirs.slice(25)) {
+        fs.rmSync(old.full, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
 let zipBlastState = { running: false, stopRequested: false };
 
-async function openLowRamZipSource(downloadUrl) {
-  // 1) اختبار دعم HTTP Range (206 Partial Content) — صفر قرص + استهلاك رام ~10MB حتى لو الملف 1GB!
+function isValidWallpaperZipEntry(rawName, uncompSize, method) {
+  const baseName = rawName.split('/').pop() || '';
+  const lowerPath = rawName.toLowerCase();
+  const lowerBase = baseName.toLowerCase();
+
+  if (
+    !baseName ||
+    rawName.endsWith('/') ||
+    lowerPath.includes('__macosx/') ||
+    lowerBase.startsWith('._') ||
+    lowerBase.includes('_thumb.') ||
+    (uncompSize > 0 && uncompSize > 9_500_000) ||
+    (method !== 0 && method !== 8)
+  ) {
+    return false;
+  }
+
+  return /\.(png|jpe?g|jfif|webp|gif)$/i.test(lowerBase);
+}
+
+async function tryOpenRangeZipSource(downloadUrl) {
   try {
     const probe = await fetch(downloadUrl, {
       headers: {
@@ -2150,7 +2205,7 @@ async function openLowRamZipSource(downloadUrl) {
 
       if (Number.isFinite(totalSize) && totalSize >= 22) {
         console.log(
-          `[zip-blast] وضع القراءة الخفيفة (HTTP Range) جاهز — حجم الملف ${(totalSize / 1024 / 1024).toFixed(1)}MB بدون تحميله بالرام!`
+          `[zip-blast] وضع القراءة الخفيفة (HTTP Range) جاهز — حجم الملف ${(totalSize / 1024 / 1024).toFixed(1)}MB (صفر قرص / ~10MB رام).`
         );
         return {
           mode: 'range',
@@ -2177,56 +2232,14 @@ async function openLowRamZipSource(downloadUrl) {
       await probe.body?.cancel?.().catch(() => {});
     }
   } catch (probeErr) {
-    console.warn('[zip-blast] تعذر اختبار HTTP Range، سيتم استخدام التدفق المباشر للقرص:', probeErr.message);
+    console.warn('[zip-blast] الرابط لا يدعم HTTP Range، سيتم استخدام التدفق المباشر بدون قرص:', probeErr.message);
   }
-
-  // 2) بديل التدفق المباشر إلى ملف مؤقت على القرص (/tmp) — استهلاك رام ~15MB فقط مهما كان حجم الملف
-  const tmpPath = path.join(os.tmpdir(), `barq-zip-${Date.now()}.zip`);
-  const res = await fetch(downloadUrl, {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(120000),
-  });
-  if (!res.ok || !res.body) {
-    throw new Error(`تعذر تحميل ملف الـ ZIP (${res.status})`);
-  }
-
-  await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmpPath));
-  const stat = fs.statSync(tmpPath);
-  const fd = fs.openSync(tmpPath, 'r');
-  console.log(
-    `[zip-blast] تم تدفق الملف للقرص المؤقت (${(stat.size / 1024 / 1024).toFixed(1)}MB) بذاكرة منخفضة.`
-  );
-
-  return {
-    mode: 'disk',
-    size: stat.size,
-    async readSlice(offset, length) {
-      if (length <= 0) return Buffer.alloc(0);
-      const safeLen = Math.min(length, Math.max(0, stat.size - offset));
-      const out = Buffer.allocUnsafe(safeLen);
-      const bytesRead = fs.readSync(fd, out, 0, safeLen, offset);
-      return bytesRead === safeLen ? out : out.subarray(0, bytesRead);
-    },
-    close() {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
-      try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore
-      }
-    },
-  };
+  return null;
 }
 
 async function parseZipImageEntriesFromSource(source) {
   if (!source || source.size < 22) return [];
 
-  // قراءة آخر 64KB فقط من نهاية الملف للعثور على End of Central Directory (0x06054b50)
   const tailLen = Math.min(source.size, 65557);
   const tailStart = source.size - tailLen;
   const tailBuf = await source.readSlice(tailStart, tailLen);
@@ -2248,7 +2261,6 @@ async function parseZipImageEntriesFromSource(source) {
     return [];
   }
 
-  // قراءة جدول الفهرس فقط (عادة بضعة كيلوبايتات)
   const cdBuf = await source.readSlice(cdOffset, cdSize);
   const entries = [];
   let pos = 0;
@@ -2265,28 +2277,11 @@ async function parseZipImageEntriesFromSource(source) {
     const rawName = cdBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
     pos += 46 + nameLen + extraLen + commentLen;
 
-    const baseName = rawName.split('/').pop() || '';
-    const lowerPath = rawName.toLowerCase();
-    const lowerBase = baseName.toLowerCase();
-
-    if (
-      !baseName ||
-      rawName.endsWith('/') ||
-      lowerPath.includes('__macosx/') ||
-      lowerBase.startsWith('._') ||
-      lowerBase.includes('_thumb.') ||
-      uncompSize <= 0 ||
-      uncompSize > 9_500_000 ||
-      (method !== 0 && method !== 8)
-    ) {
-      continue;
-    }
-
-    if (!/\.(png|jpe?g|jfif|webp|gif)$/i.test(lowerBase)) continue;
+    if (!isValidWallpaperZipEntry(rawName, uncompSize, method) || uncompSize <= 0) continue;
 
     entries.push({
       rawName,
-      baseName,
+      baseName: rawName.split('/').pop() || 'wallpaper.jpg',
       nameLen,
       method,
       compSize,
@@ -2300,7 +2295,6 @@ async function parseZipImageEntriesFromSource(source) {
 }
 
 async function readSingleZipEntryImage(source, entry) {
-  // طلب واحد يقرأ ترويسة الملف المحلي + بيانات الصورة المضغوطة فقط
   const prefetchLen = 30 + entry.nameLen + 256 + entry.compSize;
   const chunk = await source.readSlice(entry.localHeaderOffset, prefetchLen);
   if (chunk.length < 30 || chunk.readUInt32LE(0) !== 0x04034b50) return null;
@@ -2321,11 +2315,168 @@ async function readSingleZipEntryImage(source, entry) {
   return null;
 }
 
+/**
+ * قارئ ZIP بالتدفق الشبكي المباشر بدون كتابة أي بايت على القرص (0 bytes disk / ~15MB RAM)
+ * يُستخدم تلقائياً إذا كان موقع الرفع لا يدعم HTTP Range.
+ */
+async function streamZipWallpapersZeroDisk(targetChannel, downloadUrl) {
+  const connectCtrl = new AbortController();
+  const connectTimer = setTimeout(() => connectCtrl.abort(), 30000);
+  let res;
+  try {
+    res = await fetch(downloadUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      redirect: 'follow',
+      signal: connectCtrl.signal,
+    });
+  } finally {
+    clearTimeout(connectTimer);
+  }
+  if (!res.ok || !res.body) {
+    throw new Error(`تعذر فتح رابط ملف الـ ZIP (${res.status})`);
+  }
+
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('text/html')) {
+    await res.body.cancel().catch(() => {});
+    throw new Error(
+      'الرابط يرجّع صفحة ويب HTML وليس ملف `.zip` مباشر! ارفع الملف على `https://pone.rs` وانسخ الرابط المباشر منه.'
+    );
+  }
+
+  const reader = res.body.getReader();
+  let buf = Buffer.alloc(0);
+  let eof = false;
+
+  async function ensureBytes(n) {
+    while (buf.length < n && !eof) {
+      const { value, done } = await reader.read();
+      if (done) {
+        eof = true;
+        break;
+      }
+      if (value && value.length > 0) {
+        buf = buf.length === 0 ? Buffer.from(value) : Buffer.concat([buf, Buffer.from(value)]);
+      }
+    }
+    return buf.length >= n;
+  }
+
+  async function skipBytes(n) {
+    let remaining = n;
+    while (remaining > 0) {
+      if (buf.length >= remaining) {
+        buf = buf.length > remaining ? Buffer.from(buf.subarray(remaining)) : Buffer.alloc(0);
+        return true;
+      }
+      remaining -= buf.length;
+      buf = Buffer.alloc(0);
+      if (eof) return false;
+      const { value, done } = await reader.read();
+      if (done) {
+        eof = true;
+        return false;
+      }
+      if (value && value.length > 0) {
+        buf = Buffer.from(value);
+      }
+    }
+    return true;
+  }
+
+  let sent = 0;
+  let failed = 0;
+  let totalSeen = 0;
+
+  try {
+    console.log('[zip-blast] بدء النشر المباشر بالتدفق (صفر مساحة قرص)...');
+    while (await ensureBytes(4)) {
+      if (zipBlastState.stopRequested) {
+        console.log(`[zip-blast] تم إيقاف النشر يدوياً عند ${sent}.`);
+        break;
+      }
+
+      const sig = buf.readUInt32LE(0);
+      if (sig === 0x02014b50 || sig === 0x06054b50) {
+        // وصلنا لنهاية الملفات (Central Directory)
+        break;
+      }
+      if (sig !== 0x04034b50) {
+        // تجاوز أي Data Descriptor أو بايتات زائدة حتى التوقيع التالي
+        const nextIdx = buf.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]), 1);
+        if (nextIdx !== -1) {
+          buf = Buffer.from(buf.subarray(nextIdx));
+          continue;
+        }
+        const cdIdx = buf.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), 1);
+        if (cdIdx !== -1) break;
+        if (!(await skipBytes(Math.max(1, buf.length - 3)))) break;
+        continue;
+      }
+
+      if (!(await ensureBytes(30))) break;
+      const flags = buf.readUInt16LE(6);
+      const method = buf.readUInt16LE(8);
+      const compSize = buf.readUInt32LE(18);
+      const uncompSize = buf.readUInt32LE(22);
+      const nameLen = buf.readUInt16LE(26);
+      const extraLen = buf.readUInt16LE(28);
+
+      if (!(await ensureBytes(30 + nameLen + extraLen))) break;
+      const rawName = buf.subarray(30, 30 + nameLen).toString('utf8');
+      const headerLen = 30 + nameLen + extraLen;
+      buf = buf.length > headerLen ? Buffer.from(buf.subarray(headerLen)) : Buffer.alloc(0);
+
+      const hasDataDescriptor = (flags & 0x08) !== 0 && compSize === 0;
+      if (hasDataDescriptor) {
+        throw new Error(
+          'هذا الملف يحتاج رابط يدعم القراءة الجزئية (HTTP Range). ارفعه على `https://pone.rs` وراح ينفتح فوراً بدون مساحة قرص!'
+        );
+      }
+
+      const wantImage = isValidWallpaperZipEntry(rawName, uncompSize, method) && compSize > 0 && compSize <= 10_000_000;
+      if (!wantImage) {
+        if (!(await skipBytes(compSize))) break;
+        continue;
+      }
+
+      totalSeen += 1;
+      if (!(await ensureBytes(compSize))) break;
+      const compSlice = Buffer.from(buf.subarray(0, compSize));
+      buf = buf.length > compSize ? Buffer.from(buf.subarray(compSize)) : Buffer.alloc(0);
+
+      try {
+        const imgData = method === 0 ? compSlice : zlib.inflateRawSync(compSlice);
+        if (imgData && imgData.length > 0 && imgData.length <= 9_500_000) {
+          const baseName = rawName.split('/').pop() || 'wallpaper.jpg';
+          const safeExt = (baseName.split('.').pop() || 'jpg').toLowerCase().replace('jfif', 'jpg');
+          const att = new AttachmentBuilder(imgData, { name: `wallpaper-${sent + 1}.${safeExt}` });
+          await targetChannel.send({ files: [att] });
+          sent += 1;
+        }
+      } catch (imgErr) {
+        failed += 1;
+        console.warn(`[zip-blast] تعذر نشر الصورة ${rawName}:`, imgErr.message);
+      }
+
+      await new Promise((r) => setTimeout(r, 1100));
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+
+  return { ok: sent > 0 || totalSeen > 0, alreadyRunning: false, sent, total: totalSeen, failed, stopped: zipBlastState.stopRequested };
+}
+
 function normalizeDirectZipDownloadUrl(rawUrl) {
   const cleaned = rawUrl.trim().replace(/^<|>$/g, '');
-  const gdrive = cleaned.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+  // روابط Google Drive الكبيرة (>100MB) تستخدم drive.usercontent.google.com مع confirm=t لتجاوز صفحة الفحص
+  const gdrive =
+    cleaned.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i) ||
+    cleaned.match(/drive\.google\.com\/open\?id=([a-zA-Z0-9_-]+)/i) ||
+    cleaned.match(/drive\.google\.com\/uc\?.*id=([a-zA-Z0-9_-]+)/i);
   if (gdrive) {
-    return `https://drive.google.com/uc?export=download&id=${gdrive[1]}`;
+    return `https://drive.usercontent.google.com/download?id=${gdrive[1]}&export=download&confirm=t`;
   }
   return cleaned;
 }
@@ -2342,23 +2493,26 @@ async function runZipWallpaperBlast(targetChannel, zipUrl, sourceMessage = null)
 
   try {
     const downloadUrl = normalizeDirectZipDownloadUrl(zipUrl);
-    console.log(`[zip-blast] فتح ملف الصور بالوضع الاقتصادي للذاكرة: ${downloadUrl}`);
-    source = await openLowRamZipSource(downloadUrl);
-    const entries = await parseZipImageEntriesFromSource(source);
+    console.log(`[zip-blast] فتح ملف الصور بدون مساحة قرص: ${downloadUrl}`);
+    source = await tryOpenRangeZipSource(downloadUrl);
 
+    if (!source) {
+      const streamRes = await streamZipWallpapersZeroDisk(targetChannel, downloadUrl);
+      if (sourceMessage) {
+        await deleteSourceMessagesReliably(sourceMessage.channel, [sourceMessage]);
+      }
+      console.log(`[zip-blast] اكتمل النشر بالتدفق: نجح ${streamRes.sent} من ${streamRes.total}.`);
+      return streamRes;
+    }
+
+    const entries = await parseZipImageEntriesFromSource(source);
     if (entries.length === 0) {
       return {
         ok: false,
-        error: 'ما لقيت صور صالحة داخل ملف الـ ZIP (تأكد أنه رابط تحميل مباشر لملف `.zip` حقيقي ويحتوي على صور PNG/JPG/WebP/GIF).',
+        error: 'ما لقيت صور صالحة داخل ملف الـ ZIP (تأكد أنه رابط تحميل مباشر لملف `.zip` حقيقي مثل رابط `https://u.pone.rs/...`).',
         sent: 0,
         total: 0,
       };
-    }
-
-    // في وضع القرص المؤقت يمكننا حذف رسالة الـ ZIP الآن بأمان؛ أما في وضع Range فنحذفها بعد الانتهاء حتى لا ينقطع الرابط
-    if (sourceMessage && source.mode === 'disk') {
-      await deleteSourceMessagesReliably(sourceMessage.channel, [sourceMessage]);
-      sourceMessage = null;
     }
 
     console.log(`[zip-blast] تم العثور على ${entries.length} صورة جاهزة للنشر في الروم ${targetChannel.id}...`);
@@ -2423,6 +2577,7 @@ async function clearAllSlashCommands() {
 
 client.once('clientReady', async () => {
   console.log(`تم تشغيل ${config.botName} بنجاح: ${client.user.tag}`);
+  cleanupTempFilesOnStartup();
   const envWatch = (process.env.WATCH_CHANNEL_ID || config.watchChannelId || '').trim();
   if (envWatch) {
     console.log(`[auto] الرصد التلقائي مفعّل للروم: ${envWatch}`);
