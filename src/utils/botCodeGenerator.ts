@@ -31,7 +31,14 @@ export function generateBotFiles(
     botName: settings.botName,
     slashCommand: slashName,
     watchChannelId: '1567001669471047750',
+    allowedRoleId: '1097800649854431302',
     deleteSourceMessage: true,
+    telegramBridge: {
+      channelUsername: '',
+      discordChannelId: '1567005961527500840',
+      pollIntervalSeconds: 180,
+      enabled: true,
+    },
     embed: {
       title: settings.embedTitle,
       footer: settings.embedFooter,

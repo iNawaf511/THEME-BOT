@@ -76,6 +76,98 @@ function setWatchChannelId(guildId, channelId) {
   saveSettingsDb(settings);
 }
 
+const TG_SENT_DB_PATH = path.join(DATA_DIR, 'tg_sent.json');
+if (!fs.existsSync(TG_SENT_DB_PATH)) {
+  fs.writeFileSync(TG_SENT_DB_PATH, JSON.stringify({}, null, 2));
+}
+
+function normalizeTelegramUsername(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let s = raw.trim();
+  s = s.replace(/^https?:\/\/(www\.)?(t\.me|telegram\.me|telegram\.dog)\//i, '');
+  s = s.replace(/^s\//i, '');
+  s = s.replace(/^@+/, '');
+  s = s.split(/[/?#\s]/)[0] || '';
+  return s.trim();
+}
+
+function getTelegramBridgeConfig() {
+  const settings = readSettingsDb();
+  const saved = settings.telegramBridge || {};
+  const defaults = config.telegramBridge || {};
+  const channelUsername = normalizeTelegramUsername(
+    saved.channelUsername || process.env.TELEGRAM_CHANNEL || defaults.channelUsername || ''
+  );
+  const discordChannelId = String(
+    saved.discordChannelId ||
+      process.env.TELEGRAM_DISCORD_CHANNEL_ID ||
+      defaults.discordChannelId ||
+      '1567005961527500840'
+  ).trim();
+  const pollIntervalSeconds = Math.max(
+    60,
+    Number(defaults.pollIntervalSeconds || 180)
+  );
+  return {
+    channelUsername,
+    discordChannelId,
+    pollIntervalSeconds,
+    enabled: defaults.enabled !== false,
+  };
+}
+
+function saveTelegramBridgeConfig(partial) {
+  const settings = readSettingsDb();
+  settings.telegramBridge = {
+    ...(settings.telegramBridge || {}),
+    ...partial,
+  };
+  saveSettingsDb(settings);
+}
+
+function readTgSentDb() {
+  try {
+    return JSON.parse(fs.readFileSync(TG_SENT_DB_PATH, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function getTgSentSet(username) {
+  const db = readTgSentDb();
+  const arr = db[username.toLowerCase()];
+  return new Set(Array.isArray(arr) ? arr : []);
+}
+
+function markTgPostsSent(username, ids) {
+  const db = readTgSentDb();
+  const key = username.toLowerCase();
+  const set = new Set(Array.isArray(db[key]) ? db[key] : []);
+  for (const id of ids) set.add(Number(id));
+  db[key] = Array.from(set).sort((a, b) => a - b);
+  fs.writeFileSync(TG_SENT_DB_PATH, JSON.stringify(db, null, 2));
+}
+
+const ALLOWED_ROLE_ID = String(
+  process.env.ALLOWED_ROLE_ID || config.allowedRoleId || '1097800649854431302'
+).trim();
+
+function isAuthorizedBotUser(guild, member, userId) {
+  if (!guild) return false;
+  const uid = userId || member?.id || member?.user?.id;
+  // صاحب السيرفر فقط
+  if (uid && guild.ownerId && uid === guild.ownerId) return true;
+  // أو من يملك الرتبة المسموحة (1097800649854431302)
+  if (ALLOWED_ROLE_ID && member?.roles) {
+    if (member.roles.cache && typeof member.roles.cache.has === 'function') {
+      if (member.roles.cache.has(ALLOWED_ROLE_ID)) return true;
+    } else if (Array.isArray(member.roles)) {
+      if (member.roles.includes(ALLOWED_ROLE_ID)) return true;
+    }
+  }
+  return false;
+}
+
 function readPostsDb() {
   try {
     return JSON.parse(fs.readFileSync(POSTS_DB_PATH, 'utf8'));
@@ -1224,7 +1316,34 @@ function buildAllCommandsJson() {
     )
     .toJSON();
 
-  return [avtCmd, setRoomCmd, syncCmd];
+  const tgCmd = new SlashCommandBuilder()
+    .setName('tg')
+    .setDescription('ربط قناة تلقرام عامة وسحب خلفياتها كصور مباشرة إلى روم الخلفيات')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addStringOption((opt) =>
+      opt
+        .setName('القناة')
+        .setDescription('رابط أو يوزر قناة تلقرام العامة (مثال: https://t.me/channelname)')
+        .setRequired(false)
+    )
+    .addIntegerOption((opt) =>
+      opt
+        .setName('الحد')
+        .setDescription('عدد منشورات الخلفيات المراد سحبها الآن (اختياري، الافتراضي 50)')
+        .setMinValue(1)
+        .setMaxValue(500)
+        .setRequired(false)
+    )
+    .addChannelOption((opt) =>
+      opt
+        .setName('الروم')
+        .setDescription('روم ديسكورد المستهدف للخلفيات (الافتراضي 1567005961527500840)')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+        .setRequired(false)
+    )
+    .toJSON();
+
+  return [avtCmd, setRoomCmd, syncCmd, tgCmd];
 }
 
 const PROCESSED_DB_PATH = path.join(DATA_DIR, 'processed_messages.json');
@@ -1760,27 +1879,268 @@ async function runChannelBatchSync(channel, maxEmbeds = null) {
   }
 }
 
-async function syncSlashCommands() {
+let tgSyncState = { running: false, stopRequested: false };
+
+async function fetchTelegramPublicPage(username, beforeId = null) {
+  const cleanUser = normalizeTelegramUsername(username);
+  if (!cleanUser) {
+    return { ok: false, error: 'اسم قناة تلقرام غير صالح.' };
+  }
+
+  const url = beforeId
+    ? `https://t.me/s/${encodeURIComponent(cleanUser)}?before=${beforeId}`
+    : `https://t.me/s/${encodeURIComponent(cleanUser)}`;
+
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(12000),
+  });
+
+  if (!res.ok) {
+    return { ok: false, error: `تعذر فتح قناة تلقرام (HTTP ${res.status}).` };
+  }
+
+  const finalUrl = res.url || '';
+  const html = await res.text();
+  if (!finalUrl.includes('/s/') || !html.includes('tgme_widget_message')) {
+    return {
+      ok: false,
+      error: `لم يتم العثور على قناة تلقرام عامة باليوزر \`@${cleanUser}\` (تأكد من نسخ اليوزر الصحيح من رابط \`t.me/...\`، فاليوزر لا يبدأ بـ \`_\` ويجب أن يكون 5 أحرف على الأقل).`,
+    };
+  }
+
+  const titleMatch = html.match(/<div class="tgme_channel_info_header_title"[^>]*>([\s\S]*?)<\/div>/);
+  const title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : `@${cleanUser}`;
+
+  const posts = [];
+  const blocks = html.split('data-post="');
+  for (let i = 1; i < blocks.length; i++) {
+    const block = blocks[i];
+    const postKey = block.slice(0, block.indexOf('"'));
+    const idStr = postKey.split('/').pop();
+    const id = Number.parseInt(idStr || '', 10);
+    if (!Number.isFinite(id) || id <= 0) continue;
+
+    // استخراج كل صور الخلفيات داخل المنشور (فردية أو ألبوم صور)
+    const imgUrls = [];
+    const seenUrls = new Set();
+    const photoRegex =
+      /tgme_widget_message_photo_wrap[^>]*style="[^"]*background-image:url\(['"]?([^'")]+)['"]?\)/g;
+    let m;
+    while ((m = photoRegex.exec(block)) !== null) {
+      const imgUrl = m[1].replace(/&amp;/g, '&');
+      if (imgUrl.startsWith('http') && !seenUrls.has(imgUrl)) {
+        seenUrls.add(imgUrl);
+        imgUrls.push(imgUrl);
+      }
+    }
+
+    if (imgUrls.length > 0) {
+      posts.push({ id, key: postKey, images: imgUrls });
+    }
+  }
+
+  posts.sort((a, b) => a.id - b.id);
+  const beforeMatch = html.match(/data-before="(\d+)"|href="\/s\/[^"?]+\?before=(\d+)"/);
+  const prevBeforeId = beforeMatch ? Number.parseInt(beforeMatch[1] || beforeMatch[2], 10) : null;
+
+  return { ok: true, username: cleanUser, title, posts, prevBeforeId };
+}
+
+async function sendTelegramPostAsDirectImages(discordChannel, post) {
+  const files = [];
+  for (let i = 0; i < post.images.length; i++) {
+    const imgUrl = post.images[i];
+    try {
+      const buf = await fetchBuffer(imgUrl, 15000);
+      const ext = isPngBuffer(buf) ? 'png' : isGifBuffer(buf) ? 'gif' : 'jpg';
+      files.push(new AttachmentBuilder(buf, { name: `wallpaper-${post.id}-${i + 1}.${ext}` }));
+    } catch (err) {
+      console.warn(`[tg] تعذر تحميل صورة من المنشور ${post.id}:`, err.message);
+    }
+  }
+
+  if (files.length === 0) return 0;
+
+  // إرسال مباشر كصور نظيفة بدون إمبد (بحد أقصى 4 صور في الرسالة الواحدة)
+  for (let start = 0; start < files.length; start += 4) {
+    const chunk = files.slice(start, start + 4);
+    await discordChannel.send({ files: chunk });
+    if (start + 4 < files.length) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  }
+
+  return files.length;
+}
+
+async function runTelegramBackfill(discordChannel, username, maxPosts = 50) {
+  if (tgSyncState.running) {
+    return { alreadyRunning: true, sentPosts: 0, sentImages: 0 };
+  }
+
+  tgSyncState = { running: true, stopRequested: false };
+  let sentPosts = 0;
+  let sentImages = 0;
+
+  try {
+    const cleanUser = normalizeTelegramUsername(username);
+    const sentSet = getTgSentSet(cleanUser);
+    const collected = [];
+    const seenIds = new Set();
+    let beforeId = null;
+    let pageCount = 0;
+    const maxPages = Math.min(40, Math.ceil((maxPosts || 50) / 8) + 3);
+
+    while (collected.length < maxPosts && pageCount < maxPages) {
+      const page = await fetchTelegramPublicPage(cleanUser, beforeId);
+      if (!page.ok) {
+        if (pageCount === 0) return { ok: false, error: page.error, sentPosts: 0, sentImages: 0 };
+        break;
+      }
+
+      let addedThisPage = 0;
+      // نجمع الأحدث فالأقدم ثم نرتبهم لاحقاً
+      for (let i = page.posts.length - 1; i >= 0; i--) {
+        const p = page.posts[i];
+        if (seenIds.has(p.id) || sentSet.has(p.id)) continue;
+        seenIds.add(p.id);
+        collected.push(p);
+        addedThisPage += 1;
+        if (collected.length >= maxPosts) break;
+      }
+
+      pageCount += 1;
+      if (!page.prevBeforeId || page.prevBeforeId === beforeId || addedThisPage === 0) {
+        if (!page.prevBeforeId || page.prevBeforeId === beforeId) break;
+      }
+      beforeId = page.prevBeforeId;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    // نشر بترتيب زمني مرتب (من الأقدم إلى الأحدث ضمن الدفعة)
+    collected.sort((a, b) => a.id - b.id);
+    console.log(`[tg] بدء إرسال ${collected.length} منشور خلفيات من @${cleanUser} إلى ${discordChannel.id}...`);
+
+    for (const post of collected) {
+      if (tgSyncState.stopRequested) {
+        console.log(`[tg] تم إيقاف سحب خلفيات تلقرام يدوياً عند ${sentPosts}/${collected.length}.`);
+        break;
+      }
+      try {
+        const count = await sendTelegramPostAsDirectImages(discordChannel, post);
+        if (count > 0) {
+          markTgPostsSent(cleanUser, [post.id]);
+          sentPosts += 1;
+          sentImages += count;
+        }
+      } catch (postErr) {
+        console.warn(`[tg] تعذر إرسال المنشور ${post.id}:`, postErr.message);
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+
+    console.log(`[tg] اكتمل السحب من @${cleanUser}: ${sentPosts} منشور (${sentImages} صورة مباشرة).`);
+    return {
+      ok: true,
+      alreadyRunning: false,
+      sentPosts,
+      sentImages,
+      totalFound: collected.length,
+      stopped: tgSyncState.stopRequested,
+    };
+  } finally {
+    tgSyncState.running = false;
+    tgSyncState.stopRequested = false;
+  }
+}
+
+let tgPollTimer = null;
+async function pollTelegramForNewWallpapers() {
+  if (tgSyncState.running) return;
+  const tgCfg = getTelegramBridgeConfig();
+  if (!tgCfg.enabled || !tgCfg.channelUsername || !tgCfg.discordChannelId) return;
+
+  try {
+    const page = await fetchTelegramPublicPage(tgCfg.channelUsername);
+    if (!page.ok || page.posts.length === 0) return;
+
+    const sentSet = getTgSentSet(tgCfg.channelUsername);
+    // في أول تشغيل بدون سجل سابق، نسجل آخر المنشورات الحالية كنقطة بداية حتى لا يكرر القديم تلقائياً
+    // (والقديم يُسحب بالطلب عبر !tgsync أو /tg)
+    if (sentSet.size === 0) {
+      markTgPostsSent(
+        tgCfg.channelUsername,
+        page.posts.map((p) => p.id)
+      );
+      console.log(
+        `[tg] تم تفعيل المتابعة التلقائية لقناة @${tgCfg.channelUsername} (أي خلفية جديدة ستُرسل فوراً إلى ${tgCfg.discordChannelId}).`
+      );
+      return;
+    }
+
+    const newPosts = page.posts.filter((p) => !sentSet.has(p.id));
+    if (newPosts.length === 0) return;
+
+    const targetChannel = await client.channels.fetch(tgCfg.discordChannelId).catch(() => null);
+    if (!targetChannel || typeof targetChannel.send !== 'function') return;
+
+    console.log(`[tg] تم رصد ${newPosts.length} خلفية جديدة في @${tgCfg.channelUsername}!`);
+    for (const post of newPosts) {
+      try {
+        const count = await sendTelegramPostAsDirectImages(targetChannel, post);
+        if (count > 0) {
+          markTgPostsSent(tgCfg.channelUsername, [post.id]);
+        }
+      } catch (err) {
+        console.warn(`[tg] تعذر نشر الخلفية الجديدة ${post.id}:`, err.message);
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  } catch (err) {
+    console.warn('[tg] تنبيه أثناء فحص قناة تلقرام:', err.message);
+  }
+}
+
+function startTelegramPoller() {
+  if (tgPollTimer) clearInterval(tgPollTimer);
+  const tgCfg = getTelegramBridgeConfig();
+  if (!tgCfg.enabled) return;
+
+  const intervalMs = tgCfg.pollIntervalSeconds * 1000;
+  if (tgCfg.channelUsername) {
+    console.log(
+      `[tg] جسر تلقرام جاهز: @${tgCfg.channelUsername} -> الروم ${tgCfg.discordChannelId} (فحص كل ${tgCfg.pollIntervalSeconds} ثانية)`
+    );
+    setTimeout(() => pollTelegramForNewWallpapers().catch(() => {}), 8000);
+  }
+  tgPollTimer = setInterval(() => {
+    pollTelegramForNewWallpapers().catch(() => {});
+  }, intervalMs);
+}
+
+async function clearAllSlashCommands() {
   const clientId = client.application?.id || client.user.id;
   const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
-  const cmdBody = buildAllCommandsJson();
 
+  // حذف جميع أوامر السلاش العالمية
   await rest.put(Routes.applicationCommands(clientId), { body: [] }).catch(() => {});
 
+  // حذف جميع أوامر السلاش الخاصة بكل سيرفر
   const guildIds = new Set(client.guilds.cache.keys());
   if (process.env.GUILD_ID) guildIds.add(process.env.GUILD_ID.trim());
 
-  if (guildIds.size > 0) {
-    for (const guildId of guildIds) {
-      await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: cmdBody });
-    }
-    console.log(
-      `تم تفعيل الأوامر /${config.slashCommand} و /setroom و /sync فوراً في ${guildIds.size} سيرفر.`
-    );
-  } else {
-    await rest.put(Routes.applicationCommands(clientId), { body: cmdBody });
-    console.log(`تم تفعيل الأوامر /${config.slashCommand} و /setroom و /sync عالمياً.`);
+  for (const guildId of guildIds) {
+    await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: [] }).catch(() => {});
   }
+
+  console.log(
+    `[auth] تم حذف جميع أوامر السلاش من البوت بالكامل (${guildIds.size} سيرفر). الأوامر متاحة فقط لصاحب السيرفر أو رتبة ${ALLOWED_ROLE_ID}.`
+  );
 }
 
 client.once('clientReady', async () => {
@@ -1789,10 +2149,11 @@ client.once('clientReady', async () => {
   if (envWatch) {
     console.log(`[auto] الرصد التلقائي مفعّل للروم: ${envWatch}`);
   }
+  startTelegramPoller();
   try {
-    await syncSlashCommands();
+    await clearAllSlashCommands();
   } catch (err) {
-    console.error('تنبيه أثناء تسجيل الأوامر التلقائية:', err.message);
+    console.error('تنبيه أثناء حذف أوامر السلاش:', err.message);
   }
 });
 
@@ -1800,11 +2161,9 @@ client.on('guildCreate', async (guild) => {
   try {
     const clientId = client.application?.id || client.user.id;
     const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
-    await rest.put(Routes.applicationGuildCommands(clientId, guild.id), {
-      body: buildAllCommandsJson(),
-    });
+    await rest.put(Routes.applicationGuildCommands(clientId, guild.id), { body: [] });
   } catch (err) {
-    console.error('تنبيه أثناء تسجيل الأوامر في السيرفر الجديد:', err.message);
+    console.error('تنبيه أثناء تنظيف الأوامر في السيرفر الجديد:', err.message);
   }
 });
 
@@ -1895,20 +2254,104 @@ async function publishLivePair({ channel, bannerAtt, avatarAtt, executorId, sour
   upgradePermanentDownloadInBackground(sentMsg, job);
 }
 
-// الرصد التلقائي للروم المحدد (يدعم الصور المباشرة + الرسائل المحوّلة Forward من الخاص) + أوامر (!sync و !stopsync)
+// الرصد التلقائي وأوامر البوت مقصورة حصرياً على صاحب السيرفر أو رتبة 1097800649854431302
 client.on('messageCreate', async (message) => {
   try {
     if (!message.guild || message.author.bot) return;
 
+    const member =
+      message.member || (await message.guild.members.fetch(message.author.id).catch(() => null));
+    if (!isAuthorizedBotUser(message.guild, member, message.author.id)) return;
+
+    const rawText = (message.content || '').trim();
+    const text = rawText.toLowerCase();
+
+    // أوامر جسر تلقرام السريعة (!tgset و !tgsync و !tgstop)
+    if (text === '!tgstop') {
+      if (tgSyncState.running) {
+        tgSyncState.stopRequested = true;
+        await message.react('🛑').catch(() => {});
+      }
+      return;
+    }
+
+    if (text.startsWith('!tgset ')) {
+      const candidate = normalizeTelegramUsername(rawText.slice(7).trim());
+      if (!candidate) {
+        await message.reply('اكتب يوزر أو رابط قناة تلقرام العامة بعد الأمر، مثال: `!tgset https://t.me/channelname`');
+        return;
+      }
+
+      const check = await fetchTelegramPublicPage(candidate);
+      if (!check.ok) {
+        await message.reply(check.error);
+        return;
+      }
+
+      const tgCfg = getTelegramBridgeConfig();
+      saveTelegramBridgeConfig({
+        channelUsername: check.username,
+        discordChannelId: tgCfg.discordChannelId,
+      });
+      startTelegramPoller();
+      await message.reply(
+        `✅ تم ربط قناة تلقرام العامة **${check.title}** (\`@${check.username}\`) بنجاح بروم الخلفيات <#${tgCfg.discordChannelId}>!\n- لسحب الخلفيات القديمة الآن كصور مباشرة اكتب: \`!tgsync 50\` (أو \`!tgsync\` للدفعة الكاملة)\n- ولإيقاف السحب بأي وقت اكتب: \`!tgstop\``
+      );
+      return;
+    }
+
+    if (text === '!tgsync' || text.startsWith('!tgsync ')) {
+      const parts = rawText.split(/\s+/).slice(1);
+      let maxPosts = 50;
+      let explicitChannel = '';
+
+      for (const part of parts) {
+        if (/^\d+$/.test(part)) {
+          maxPosts = Math.min(500, Math.max(1, Number.parseInt(part, 10)));
+        } else if (!explicitChannel) {
+          explicitChannel = normalizeTelegramUsername(part);
+        }
+      }
+
+      const tgCfg = getTelegramBridgeConfig();
+      const targetUsername = explicitChannel || tgCfg.channelUsername;
+      if (!targetUsername) {
+        await message.reply(
+          'حدد قناة تلقرام العامة أولاً عبر الأمر:\n`!tgset https://t.me/اسم_القناة`\nأو اكتب مباشرة: `!tgsync https://t.me/اسم_القناة 30`'
+        );
+        return;
+      }
+
+      if (explicitChannel && explicitChannel !== tgCfg.channelUsername) {
+        saveTelegramBridgeConfig({
+          channelUsername: explicitChannel,
+          discordChannelId: tgCfg.discordChannelId,
+        });
+      }
+
+      if (tgSyncState.running) {
+        await message.react('⏳').catch(() => {});
+        return;
+      }
+
+      const targetChannel =
+        (await client.channels.fetch(tgCfg.discordChannelId).catch(() => null)) || message.channel;
+
+      await message.react('⚡').catch(() => {});
+      const result = await runTelegramBackfill(targetChannel, targetUsername, maxPosts);
+      if (result.ok === false) {
+        await message.reply(result.error);
+        return;
+      }
+      await message.react(result.sentImages > 0 ? '✅' : 'ℹ️').catch(() => {});
+      return;
+    }
+
     const watchChannelId = getWatchChannelId(message.guild.id);
     if (!watchChannelId || message.channel.id !== watchChannelId) return;
 
-    const text = (message.content || '').trim().toLowerCase();
-
     // أمر نصي مباشر !stopsync لإيقاف التصفية الجارية
     if (text === '!stopsync') {
-      const canManage = message.member?.permissions?.has(PermissionFlagsBits.ManageChannels);
-      if (!canManage) return;
       if (activeSyncState.running) {
         activeSyncState.stopRequested = true;
         await message.react('🛑').catch(() => {});
@@ -1918,8 +2361,6 @@ client.on('messageCreate', async (message) => {
 
     // أمر نصي مباشر !sync لتصفية كل الرسائل القديمة في الروم بدون حذفها
     if (text === '!sync' || text.startsWith('!sync ')) {
-      const canManage = message.member?.permissions?.has(PermissionFlagsBits.ManageChannels);
-      if (!canManage) return;
       const limitArg = Number.parseInt(text.split(/\s+/)[1] || '', 10);
       const maxEmbeds = Number.isFinite(limitArg) && limitArg > 0 ? limitArg : null;
 
@@ -2047,81 +2488,12 @@ client.on('interactionCreate', async (interaction) => {
     `[interaction] type=${interaction.type} name=${interaction.commandName || interaction.customId || 'unknown'} user=${interaction.user?.tag}`
   );
   try {
-    if (interaction.isChatInputCommand() && interaction.commandName === 'sync') {
-      if (activeSyncState.running) {
-        return interaction.reply({
-          content: 'التصفية شغالة حالياً بالفعل! لإيقافها اكتب `!stopsync` في الروم.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      const maxEmbeds = interaction.options.getInteger('الحد');
-      const watchId = getWatchChannelId(interaction.guildId) || interaction.channelId;
-      const targetChannel =
-        (watchId && (await client.channels.fetch(watchId).catch(() => null))) ||
-        interaction.channel;
-
-      await interaction.reply({
-        content: `بدأت تصفية رسائل <#${targetChannel.id}> ودمج كل افاتار مع بنره تلقائياً **بدون حذف أي رسالة قديمة**.\n*(لإيقاف العملية بأي وقت اكتب \`!stopsync\` في الروم)*`,
-        flags: MessageFlags.Ephemeral,
-      });
-
-      const result = await runChannelBatchSync(targetChannel, maxEmbeds);
-      await interaction
-        .followUp({
-          content: `✔ اكتملت التصفية في <#${targetChannel.id}>: تم إنشاء **${result.created}** إمبد من أصل **${result.total}** بدون حذف أي رسالة قديمة.`,
-          flags: MessageFlags.Ephemeral,
-        })
-        .catch(() => {});
-      return;
-    }
-
-    if (interaction.isChatInputCommand() && interaction.commandName === 'setroom') {
-      const enabled = interaction.options.getBoolean('تفعيل');
-      if (enabled === false) {
-        setWatchChannelId(interaction.guildId, '');
-        return interaction.reply({
-          content: 'تم إيقاف الرصد التلقائي للروم في هذا السيرفر.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      const targetChannel = interaction.options.getChannel('الروم') || interaction.channel;
-      setWatchChannelId(interaction.guildId, targetChannel.id);
-      console.log(`[auto] تم تعيين الروم التلقائي: ${targetChannel.id} في السيرفر ${interaction.guildId}`);
-
+    // جميع أوامر السلاش محذوفة بالكامل — ولو وصل أمر قديم من الكاش يتم رفضه فوراً
+    if (interaction.isChatInputCommand()) {
       return interaction.reply({
-        content: `تم تفعيل الرصد التلقائي في <#${targetChannel.id}>.\nأي صورة أو صورتين تُرسل هناك سيحوّلها البوت تلقائياً إلى إمبد برق.\n\n*(لتثبيته حتى بعد إعادة النشر، أضف المتغير \`WATCH_CHANNEL_ID\` = \`${targetChannel.id}\` في إعدادات الاستضافة)*`,
+        content: 'تم إيقاف وحذف جميع أوامر السلاش من هذا البوت.',
         flags: MessageFlags.Ephemeral,
       });
-    }
-
-    if (interaction.isChatInputCommand() && interaction.commandName === config.slashCommand) {
-      const avatarAtt = interaction.options.getAttachment('الصورة');
-      const bannerAtt = interaction.options.getAttachment('البنر');
-
-      if (!avatarAtt && !bannerAtt) {
-        return interaction.reply({
-          content: 'ارفع الصورة أو البنر أو كليهما.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      console.log(`[avt] استلام أمر من ${interaction.user.tag}`);
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-      const job = await buildEmbedJob({
-        bannerAtt,
-        avatarAtt,
-        executorId: interaction.user.id,
-      });
-
-      const channel = interaction.channel || (await client.channels.fetch(interaction.channelId));
-      const sentMsg = await channel.send(job.payload);
-      await interaction.deleteReply().catch(() => {});
-
-      upgradePermanentDownloadInBackground(sentMsg, job);
-      return;
     }
 
     if (
