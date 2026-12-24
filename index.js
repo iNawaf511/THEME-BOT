@@ -104,11 +104,20 @@ function getExtension(filename, contentType = '') {
   return 'png';
 }
 
-function isGifBuffer(buffer, ext) {
-  if (ext === 'gif') return true;
+function isGifBuffer(buffer) {
   if (!buffer || buffer.length < 6) return false;
   const header = buffer.subarray(0, 6).toString('ascii');
   return header === 'GIF87a' || header === 'GIF89a';
+}
+
+function isAnimatedGifBuffer(buffer) {
+  if (!isGifBuffer(buffer)) return false;
+  try {
+    const reader = new GifReader(new Uint8Array(buffer));
+    return reader.numFrames() > 1;
+  } catch {
+    return false;
+  }
 }
 
 function isPngBuffer(buf) {
@@ -127,29 +136,111 @@ function isJpegBuffer(buf) {
 }
 
 async function fetchBuffer(url, timeoutMs = 15000) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (!res.ok) throw new Error(`تعذر تحميل الصورة: ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
+}
+
+function buildUnproxiedGifCandidate(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    let changed = false;
+
+    if (host === 'media.discordapp.net') {
+      u.hostname = 'cdn.discordapp.com';
+      changed = true;
+    }
+    if (u.searchParams.has('format')) {
+      u.searchParams.delete('format');
+      changed = true;
+    }
+    if (u.searchParams.has('width')) {
+      u.searchParams.delete('width');
+      changed = true;
+    }
+    if (u.searchParams.has('height')) {
+      u.searchParams.delete('height');
+      changed = true;
+    }
+    if (/\/a_[a-f0-9]+\.(webp|png|jpe?g)$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\.(webp|png|jpe?g)$/i, '.gif');
+      changed = true;
+    }
+    return changed ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBestImageBuffer(att) {
+  let rawBuffer = att._cachedBuffer || null;
+
+  if (!rawBuffer) {
+    try {
+      rawBuffer = await fetchBuffer(att.url);
+    } catch (firstErr) {
+      if (att.proxyURL && att.proxyURL !== att.url) {
+        rawBuffer = await fetchBuffer(att.proxyURL);
+      } else {
+        throw firstErr;
+      }
+    }
+  }
+
+  // إذا كان الرابط يشير إلى GIF متحرك لكنه رجع بصيغة WebP من بروكسي ديسكورد، نجلب ملف GIF الأصلي مباشرة
+  const looksLikeGifUrl =
+    /\.gif(\?|$)/i.test(att.url || '') ||
+    /\.gif(\?|$)/i.test(att.name || '') ||
+    /\/a_[a-f0-9]+/i.test(att.url || '') ||
+    (att.url || '').includes('animated=true');
+
+  if (looksLikeGifUrl && !isGifBuffer(rawBuffer)) {
+    const originalGifUrl = buildUnproxiedGifCandidate(att.url) || buildUnproxiedGifCandidate(att.proxyURL);
+    if (originalGifUrl && originalGifUrl !== att.url) {
+      try {
+        const candidateBuf = await fetchBuffer(originalGifUrl, 12000);
+        if (isGifBuffer(candidateBuf)) {
+          return candidateBuf;
+        }
+      } catch {
+        // نكمل بالملف المحمّل ونفك تشفيره كصورة ثابتة بدون فشل
+      }
+    }
+  }
+
+  return rawBuffer;
 }
 
 function buildDiscordPngProxyUrl(url, maxDim = null) {
   if (!url) return null;
   try {
     const u = new URL(url);
-    if (u.hostname === 'cdn.discordapp.com') {
+    const host = u.hostname.toLowerCase();
+    if (host === 'cdn.discordapp.com') {
       u.hostname = 'media.discordapp.net';
     }
-    u.searchParams.set('format', 'png');
-    if (maxDim) {
-      u.searchParams.set('width', String(maxDim));
+    if (
+      u.hostname === 'media.discordapp.net' ||
+      /^images-ext-\d+\.discordapp\.net$/i.test(u.hostname)
+    ) {
+      u.searchParams.set('format', 'png');
+      if (maxDim) {
+        u.searchParams.set('width', String(maxDim));
+      }
+      return u.toString();
     }
-    return u.toString();
+    return null;
   } catch {
     return null;
   }
 }
 
-async function decodeImageBuffer(buffer, proxyUrl = null) {
+async function decodeImageBuffer(buffer, proxyUrl = null, rawUrl = null) {
   if (isPngBuffer(buffer)) {
     const decoded = PNG.sync.read(buffer);
     return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
@@ -165,20 +256,56 @@ async function decodeImageBuffer(buffer, proxyUrl = null) {
     return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
   }
 
-  if (isGifBuffer(buffer, '')) {
-    const reader = new GifReader(new Uint8Array(buffer));
-    const data = new Uint8Array(reader.width * reader.height * 4);
-    reader.decodeAndBlitFrameRGBA(0, data);
-    return { width: reader.width, height: reader.height, data };
+  if (isGifBuffer(buffer)) {
+    try {
+      const reader = new GifReader(new Uint8Array(buffer));
+      const data = new Uint8Array(reader.width * reader.height * 4);
+      reader.decodeAndBlitFrameRGBA(0, data);
+      return { width: reader.width, height: reader.height, data };
+    } catch {
+      // ننتقل لتحويل PNG عبر البروكسي لو كان ترويسة GIF معطوبة
+    }
   }
 
-  // WebP أو الصيغ الأخرى: تحويل فوري إلى PNG عبر خادم ديسكورد
-  const pngProxy = buildDiscordPngProxyUrl(proxyUrl);
-  if (pngProxy) {
-    const pngBuf = await fetchBuffer(pngProxy, 15000);
-    if (isPngBuffer(pngBuf)) {
-      const decoded = PNG.sync.read(pngBuf);
-      return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
+  // WebP / AVIF أو أي صيغة أخرى: 1) تحويل فوري عبر خادم ديسكورد
+  const discordProxyCandidates = [
+    buildDiscordPngProxyUrl(proxyUrl),
+    buildDiscordPngProxyUrl(rawUrl),
+  ].filter(Boolean);
+
+  for (const pngProxy of discordProxyCandidates) {
+    try {
+      const pngBuf = await fetchBuffer(pngProxy, 15000);
+      if (isPngBuffer(pngBuf)) {
+        const decoded = PNG.sync.read(pngBuf);
+        return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
+      }
+      if (isJpegBuffer(pngBuf)) {
+        const decoded = jpeg.decode(pngBuf, {
+          useTArray: true,
+          formatAsRGBA: true,
+          maxMemoryUsageInMB: 96,
+          maxResolutionInMP: 25,
+        });
+        return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
+      }
+    } catch {
+      // جرّب البديل التالي
+    }
+  }
+
+  // 2) محول الصور العام wsrv.nl للروابط الخارجية (WebP / AVIF / HEIC وغيرها)
+  const fallbackSource = rawUrl || proxyUrl;
+  if (fallbackSource && /^https?:\/\//i.test(fallbackSource)) {
+    try {
+      const wsrvUrl = `https://wsrv.nl/?url=${encodeURIComponent(fallbackSource)}&output=png`;
+      const pngBuf = await fetchBuffer(wsrvUrl, 15000);
+      if (isPngBuffer(pngBuf)) {
+        const decoded = PNG.sync.read(pngBuf);
+        return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -557,8 +684,8 @@ function pickFrameAt(decoded, elapsedMs) {
  *   (صفر فقدان جودة + استجابة فورية + استهلاك RAM منخفض جداً).
  * - إذا كانت الصورة صغيرة/منخفضة الدقة: نرقّيها تلقائياً حتى 2x مع تحسين الحدة والوضوح.
  */
-async function prepareStaticImage(rawBuffer, rawExt, role, proxyUrl = null) {
-  const decoded = await decodeImageBuffer(rawBuffer, proxyUrl);
+async function prepareStaticImage(rawBuffer, rawExt, role, proxyUrl = null, rawUrl = null) {
+  const decoded = await decodeImageBuffer(rawBuffer, proxyUrl, rawUrl);
   const srcW = decoded.width || 1024;
   const srcH = decoded.height || 1024;
 
@@ -902,12 +1029,18 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
   let avatarData = null;
 
   if (bannerAtt) {
-    const rawBuffer = bannerAtt._cachedBuffer || (await fetchBuffer(bannerAtt.url));
+    const rawBuffer = await fetchBestImageBuffer(bannerAtt);
     const rawExt = getExtension(bannerAtt.name, bannerAtt.contentType || '');
-    const animated = isGifBuffer(rawBuffer, rawExt);
+    const animated = isAnimatedGifBuffer(rawBuffer);
     const result = animated
       ? { buffer: rawBuffer, ext: 'gif', img: null }
-      : await prepareStaticImage(rawBuffer, rawExt, 'banner', bannerAtt.proxyURL || bannerAtt.url);
+      : await prepareStaticImage(
+          rawBuffer,
+          rawExt,
+          'banner',
+          bannerAtt.proxyURL || bannerAtt.url,
+          bannerAtt.url
+        );
     const renamedName = `${config.naming.bannerPrefix}.${result.ext}`;
     const localFile = path.join(postFolder, `banner.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
@@ -917,12 +1050,18 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
   }
 
   if (avatarAtt) {
-    const rawBuffer = avatarAtt._cachedBuffer || (await fetchBuffer(avatarAtt.url));
+    const rawBuffer = await fetchBestImageBuffer(avatarAtt);
     const rawExt = getExtension(avatarAtt.name, avatarAtt.contentType || '');
-    const animated = isGifBuffer(rawBuffer, rawExt);
+    const animated = isAnimatedGifBuffer(rawBuffer);
     const result = animated
       ? { buffer: rawBuffer, ext: 'gif', img: null }
-      : await prepareStaticImage(rawBuffer, rawExt, 'avatar', avatarAtt.proxyURL || avatarAtt.url);
+      : await prepareStaticImage(
+          rawBuffer,
+          rawExt,
+          'avatar',
+          avatarAtt.proxyURL || avatarAtt.url,
+          avatarAtt.url
+        );
     const renamedName = `${config.naming.avatarPrefix}.${result.ext}`;
     const localFile = path.join(postFolder, `avatar.${result.ext}`);
     fs.writeFileSync(localFile, result.buffer);
@@ -1112,14 +1251,14 @@ function isImageAttachment(att) {
   if (!att) return false;
   if (att.contentType && att.contentType.toLowerCase().startsWith('image/')) return true;
   const name = (att.name || att.url || '').toLowerCase();
-  return /\.(png|jpe?g|webp|gif)(\?|$)/i.test(name);
+  return /\.(png|jpe?g|jfif|webp|avif|bmp|gif)(\?|$)/i.test(name);
 }
 
 function guessNameFromUrl(urlStr, fallback = 'image.png') {
   try {
     const pathname = new URL(urlStr).pathname;
     const base = pathname.split('/').filter(Boolean).pop();
-    if (base && /\.(png|jpe?g|webp|gif)$/i.test(base)) return base;
+    if (base && /\.(png|jpe?g|jfif|webp|avif|bmp|gif)$/i.test(base)) return base;
   } catch {
     // ignore malformed URL
   }
@@ -1141,14 +1280,20 @@ function isLikelyImageUrl(urlStr) {
   try {
     const u = new URL(urlStr);
     const pathLower = u.pathname.toLowerCase();
-    if (/\.(png|jpe?g|webp|gif)$/i.test(pathLower)) return true;
+    if (/\.(png|jpe?g|jfif|webp|avif|bmp|gif)$/i.test(pathLower)) return true;
     const host = u.hostname.toLowerCase();
     if (
-      (host === 'cdn.discordapp.com' || host === 'media.discordapp.net') &&
+      (host === 'cdn.discordapp.com' ||
+        host === 'media.discordapp.net' ||
+        /^images-ext-\d+\.discordapp\.net$/.test(host)) &&
       (pathLower.includes('/avatars/') ||
         pathLower.includes('/banners/') ||
-        pathLower.includes('/attachments/'))
+        pathLower.includes('/attachments/') ||
+        pathLower.includes('/external/'))
     ) {
+      return true;
+    }
+    if (host.endsWith('.tenor.com') || host.endsWith('.giphy.com')) {
       return true;
     }
     return false;
