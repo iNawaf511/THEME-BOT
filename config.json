@@ -1,6 +1,8 @@
 {
   "botName": "برق",
   "slashCommand": "avt",
+  "watchChannelId": "1567001669471047750",
+  "deleteSourceMessage": true,
   "embed": {
     "title": "",
     "footer": "",

@@ -30,6 +30,8 @@ export function generateBotFiles(
   const configObject = {
     botName: settings.botName,
     slashCommand: slashName,
+    watchChannelId: '1567001669471047750',
+    deleteSourceMessage: true,
     embed: {
       title: settings.embedTitle,
       footer: settings.embedFooter,

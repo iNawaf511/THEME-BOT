@@ -8,12 +8,14 @@ import {
   AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelType,
   Client,
   ContainerBuilder,
   GatewayIntentBits,
   MediaGalleryBuilder,
   MediaGalleryItemBuilder,
   MessageFlags,
+  PermissionFlagsBits,
   REST,
   Routes,
   SlashCommandBuilder,
@@ -32,10 +34,46 @@ const config = JSON.parse(fs.readFileSync('./config.json', 'utf8'));
 const DATA_DIR = path.resolve('./data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const POSTS_DB_PATH = path.join(DATA_DIR, 'posts.json');
+const SETTINGS_DB_PATH = path.join(DATA_DIR, 'settings.json');
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 if (!fs.existsSync(POSTS_DB_PATH)) {
   fs.writeFileSync(POSTS_DB_PATH, JSON.stringify({}, null, 2));
+}
+if (!fs.existsSync(SETTINGS_DB_PATH)) {
+  fs.writeFileSync(SETTINGS_DB_PATH, JSON.stringify({}, null, 2));
+}
+
+function readSettingsDb() {
+  try {
+    return JSON.parse(fs.readFileSync(SETTINGS_DB_PATH, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveSettingsDb(next) {
+  fs.writeFileSync(SETTINGS_DB_PATH, JSON.stringify(next, null, 2));
+}
+
+function getWatchChannelId(guildId) {
+  const settings = readSettingsDb();
+  if (guildId && settings.guilds && Object.prototype.hasOwnProperty.call(settings.guilds, guildId)) {
+    return settings.guilds[guildId] || '';
+  }
+  if (settings.watchChannelId) return settings.watchChannelId;
+  return (process.env.WATCH_CHANNEL_ID || config.watchChannelId || '').trim();
+}
+
+function setWatchChannelId(guildId, channelId) {
+  const settings = readSettingsDb();
+  if (!settings.guilds) settings.guilds = {};
+  if (guildId) {
+    settings.guilds[guildId] = channelId || '';
+  } else {
+    settings.watchChannelId = channelId || '';
+  }
+  saveSettingsDb(settings);
 }
 
 function readPostsDb() {
@@ -916,11 +954,15 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
 }
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+  ],
 });
 
-function buildSlashCommandJson() {
-  return new SlashCommandBuilder()
+function buildAllCommandsJson() {
+  const avtCmd = new SlashCommandBuilder()
     .setName(config.slashCommand)
     .setDescription('تعبئة قالب برق بالافاتار أو البنر وإرساله كإمبد مع زر تحميل ومعاينة (يدعم GIF)')
     .addAttachmentOption((opt) =>
@@ -936,12 +978,95 @@ function buildSlashCommandJson() {
         .setRequired(false)
     )
     .toJSON();
+
+  const setRoomCmd = new SlashCommandBuilder()
+    .setName('setroom')
+    .setDescription('تحديد أو إيقاف الروم التلقائي الذي يحوّل أي صور تُرسل فيه إلى إمبد برق')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addChannelOption((opt) =>
+      opt
+        .setName('الروم')
+        .setDescription('الروم المخصص للرصد التلقائي (يستخدم الروم الحالي إذا تُرك فارغاً)')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+        .setRequired(false)
+    )
+    .addBooleanOption((opt) =>
+      opt
+        .setName('تفعيل')
+        .setDescription('تفعيل أو إيقاف الرصد التلقائي للروم')
+        .setRequired(false)
+    )
+    .toJSON();
+
+  return [avtCmd, setRoomCmd];
+}
+
+function isImageAttachment(att) {
+  if (!att) return false;
+  if (att.contentType && att.contentType.toLowerCase().startsWith('image/')) return true;
+  const name = (att.name || '').toLowerCase();
+  return /\.(png|jpe?g|webp|gif)(\?|$)/i.test(name);
+}
+
+/**
+ * يفرّق تلقائياً بين صورة البنر وصورة الافاتار من أبعاد الصور المرسلة:
+ * - عند إرسال صورتين: الأعرض نسبةً (عرض/ارتفاع) توضع في البنر والأخرى في الافاتار.
+ * - عند إرسال صورة واحدة: إذا كانت عرضية (نسبة >= 1.25) توضع في البنر وإلا في الافاتار.
+ */
+function classifyImageAttachments(attachments) {
+  const images = attachments.filter(isImageAttachment).slice(0, 2);
+  if (images.length === 0) return { bannerAtt: null, avatarAtt: null };
+
+  if (images.length === 1) {
+    const img = images[0];
+    const ratio = img.width && img.height ? img.width / img.height : 1;
+    return ratio >= 1.25
+      ? { bannerAtt: img, avatarAtt: null }
+      : { bannerAtt: null, avatarAtt: img };
+  }
+
+  const [first, second] = images;
+  const r1 = first.width && first.height ? first.width / first.height : 1.5;
+  const r2 = second.width && second.height ? second.width / second.height : 1.0;
+
+  return r1 >= r2
+    ? { bannerAtt: first, avatarAtt: second }
+    : { bannerAtt: second, avatarAtt: first };
+}
+
+function upgradePermanentDownloadInBackground(sentMsg, job) {
+  if (!job.rawEntries || job.rawEntries.length === 0) return;
+  (async () => {
+    try {
+      const zipBuffer = createUtf8ZipBuffer(job.rawEntries);
+      const permanentZipUrl = await uploadPermanentFile(
+        zipBuffer,
+        'barq-pack.zip',
+        'application/zip'
+      );
+      if (!permanentZipUrl) return;
+
+      await sentMsg.edit({
+        flags: MessageFlags.IsComponentsV2,
+        components: buildComponents({
+          previewUrl: `attachment://${job.previewFilename}`,
+          executorId: job.executorId,
+          postId: job.postId,
+          permanentZipUrl,
+        }),
+        allowedMentions: { parse: [] },
+      });
+      console.log(`[avt] تم ترقية زر التحميل الدائم بنجاح (${job.postId})`);
+    } catch (bgErr) {
+      console.warn('[avt] تعذر ترقية الرابط الدائم بالخلفية:', bgErr.message);
+    }
+  })();
 }
 
 async function syncSlashCommands() {
   const clientId = client.application?.id || client.user.id;
   const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
-  const cmdBody = [buildSlashCommandJson()];
+  const cmdBody = buildAllCommandsJson();
 
   await rest.put(Routes.applicationCommands(clientId), { body: [] }).catch(() => {});
 
@@ -952,19 +1077,23 @@ async function syncSlashCommands() {
     for (const guildId of guildIds) {
       await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: cmdBody });
     }
-    console.log(`تم تفعيل الأمر /${config.slashCommand} فوراً في ${guildIds.size} سيرفر.`);
+    console.log(`تم تفعيل الأوامر /${config.slashCommand} و /setroom فوراً في ${guildIds.size} سيرفر.`);
   } else {
     await rest.put(Routes.applicationCommands(clientId), { body: cmdBody });
-    console.log(`تم تفعيل الأمر /${config.slashCommand} عالمياً.`);
+    console.log(`تم تفعيل الأوامر /${config.slashCommand} و /setroom عالمياً.`);
   }
 }
 
 client.once('clientReady', async () => {
   console.log(`تم تشغيل ${config.botName} بنجاح: ${client.user.tag}`);
+  const envWatch = (process.env.WATCH_CHANNEL_ID || config.watchChannelId || '').trim();
+  if (envWatch) {
+    console.log(`[auto] الرصد التلقائي مفعّل للروم: ${envWatch}`);
+  }
   try {
     await syncSlashCommands();
   } catch (err) {
-    console.error('تنبيه أثناء تسجيل الأمر التلقائي:', err.message);
+    console.error('تنبيه أثناء تسجيل الأوامر التلقائية:', err.message);
   }
 });
 
@@ -973,10 +1102,10 @@ client.on('guildCreate', async (guild) => {
     const clientId = client.application?.id || client.user.id;
     const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
     await rest.put(Routes.applicationGuildCommands(clientId, guild.id), {
-      body: [buildSlashCommandJson()],
+      body: buildAllCommandsJson(),
     });
   } catch (err) {
-    console.error('تنبيه أثناء تسجيل الأمر في السيرفر الجديد:', err.message);
+    console.error('تنبيه أثناء تسجيل الأوامر في السيرفر الجديد:', err.message);
   }
 });
 
@@ -988,11 +1117,65 @@ client.on('shardError', (err) => {
   console.error('[shard error]', err.message);
 });
 
+// الرصد التلقائي للروم المحدد: أي رسالة تحتوي على صورة أو صورتين تتحول فوراً إلى إمبد برق
+client.on('messageCreate', async (message) => {
+  try {
+    if (!message.guild || message.author.bot) return;
+
+    const watchChannelId = getWatchChannelId(message.guild.id);
+    if (!watchChannelId || message.channel.id !== watchChannelId) return;
+
+    const attachments = Array.from(message.attachments.values());
+    const { bannerAtt, avatarAtt } = classifyImageAttachments(attachments);
+    if (!bannerAtt && !avatarAtt) return;
+
+    console.log(
+      `[auto] استلام ${bannerAtt && avatarAtt ? 'صورتين (بنر + افاتار)' : bannerAtt ? 'بنر' : 'افاتار'} من ${message.author.tag}`
+    );
+
+    const job = await buildEmbedJob({
+      bannerAtt,
+      avatarAtt,
+      executorId: message.author.id,
+    });
+
+    const sentMsg = await message.channel.send(job.payload);
+
+    if (config.deleteSourceMessage !== false) {
+      await message.delete().catch(() => {});
+    }
+
+    upgradePermanentDownloadInBackground(sentMsg, job);
+  } catch (err) {
+    console.error('[auto] خطأ أثناء معالجة رسالة الروم التلقائي:', err);
+  }
+});
+
 client.on('interactionCreate', async (interaction) => {
   console.log(
     `[interaction] type=${interaction.type} name=${interaction.commandName || interaction.customId || 'unknown'} user=${interaction.user?.tag}`
   );
   try {
+    if (interaction.isChatInputCommand() && interaction.commandName === 'setroom') {
+      const enabled = interaction.options.getBoolean('تفعيل');
+      if (enabled === false) {
+        setWatchChannelId(interaction.guildId, '');
+        return interaction.reply({
+          content: 'تم إيقاف الرصد التلقائي للروم في هذا السيرفر.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      const targetChannel = interaction.options.getChannel('الروم') || interaction.channel;
+      setWatchChannelId(interaction.guildId, targetChannel.id);
+      console.log(`[auto] تم تعيين الروم التلقائي: ${targetChannel.id} في السيرفر ${interaction.guildId}`);
+
+      return interaction.reply({
+        content: `تم تفعيل الرصد التلقائي في <#${targetChannel.id}>.\nأي صورة أو صورتين تُرسل هناك سيحوّلها البوت تلقائياً إلى إمبد برق.\n\n*(لتثبيته حتى بعد إعادة النشر، أضف المتغير \`WATCH_CHANNEL_ID\` = \`${targetChannel.id}\` في إعدادات الاستضافة)*`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
     if (interaction.isChatInputCommand() && interaction.commandName === config.slashCommand) {
       const avatarAtt = interaction.options.getAttachment('الصورة');
       const bannerAtt = interaction.options.getAttachment('البنر');
@@ -1017,34 +1200,7 @@ client.on('interactionCreate', async (interaction) => {
       const sentMsg = await channel.send(job.payload);
       await interaction.deleteReply().catch(() => {});
 
-      // رفع ملف ZIP للرابط الدائم بالخلفية بدون تعطيل رد الأمر، ثم ترقية الزر تلقائياً
-      if (job.rawEntries.length > 0) {
-        (async () => {
-          try {
-            const zipBuffer = createUtf8ZipBuffer(job.rawEntries);
-            const permanentZipUrl = await uploadPermanentFile(
-              zipBuffer,
-              'barq-pack.zip',
-              'application/zip'
-            );
-            if (!permanentZipUrl) return;
-
-            await sentMsg.edit({
-              flags: MessageFlags.IsComponentsV2,
-              components: buildComponents({
-                previewUrl: `attachment://${job.previewFilename}`,
-                executorId: job.executorId,
-                postId: job.postId,
-                permanentZipUrl,
-              }),
-              allowedMentions: { parse: [] },
-            });
-            console.log(`[avt] تم ترقية زر التحميل الدائم بنجاح (${job.postId})`);
-          } catch (bgErr) {
-            console.warn('[avt] تعذر ترقية الرابط الدائم بالخلفية:', bgErr.message);
-          }
-        })();
-      }
+      upgradePermanentDownloadInBackground(sentMsg, job);
       return;
     }
 
@@ -1126,6 +1282,12 @@ if (!BOT_TOKEN) {
 
 console.log('[boot] جاري تسجيل الدخول إلى ديسكورد...');
 client.login(BOT_TOKEN).catch((err) => {
-  console.error('فشل تسجيل الدخول إلى ديسكورد:', err.message);
+  if (String(err?.message || '').toLowerCase().includes('disallowed intents')) {
+    console.error(
+      'تنبيه مهم: فعّل خيار Message Content Intent من Discord Developer Portal -> Bot -> Privileged Gateway Intents -> Save ثم أعد التشغيل.'
+    );
+  } else {
+    console.error('فشل تسجيل الدخول إلى ديسكورد:', err.message);
+  }
   process.exit(1);
 });
