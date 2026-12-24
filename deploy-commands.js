@@ -45,6 +45,19 @@ const setRoomCommand = new SlashCommandBuilder()
       .setRequired(false)
   );
 
+const syncCommand = new SlashCommandBuilder()
+  .setName('sync')
+  .setDescription('تصفية كل رسائل الصور القديمة في الروم ودمج كل افاتار مع بنره في إمبد برق بدون حذف القديم')
+  .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+  .addIntegerOption((opt) =>
+    opt
+      .setName('الحد')
+      .setDescription('أقصى عدد إمبدات للتحويل في هذه الدفعة (اختياري — اتركه فارغاً للكل)')
+      .setMinValue(1)
+      .setMaxValue(500)
+      .setRequired(false)
+  );
+
 const BOT_TOKEN = (
   process.env.DISCORD_TOKEN ||
   process.env.TOKEN ||
@@ -56,11 +69,11 @@ const BOT_TOKEN = (
   .replace(/^["']|["']$/g, '');
 
 const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
-const body = [avtCommand.toJSON(), setRoomCommand.toJSON()];
+const body = [avtCommand.toJSON(), setRoomCommand.toJSON(), syncCommand.toJSON()];
 
 async function deploy() {
   try {
-    console.log(`جاري تسجيل الأوامر /${config.slashCommand} و /setroom ...`);
+    console.log(`جاري تسجيل الأوامر /${config.slashCommand} و /setroom و /sync ...`);
     if (process.env.GUILD_ID) {
       await rest.put(
         Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),

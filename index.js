@@ -998,7 +998,41 @@ function buildAllCommandsJson() {
     )
     .toJSON();
 
-  return [avtCmd, setRoomCmd];
+  const syncCmd = new SlashCommandBuilder()
+    .setName('sync')
+    .setDescription('تصفية كل رسائل الصور القديمة في الروم ودمج كل افاتار مع بنره في إمبد برق بدون حذف القديم')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addIntegerOption((opt) =>
+      opt
+        .setName('الحد')
+        .setDescription('أقصى عدد إمبدات للتحويل في هذه الدفعة (اختياري — اتركه فارغاً للكل)')
+        .setMinValue(1)
+        .setMaxValue(500)
+        .setRequired(false)
+    )
+    .toJSON();
+
+  return [avtCmd, setRoomCmd, syncCmd];
+}
+
+const PROCESSED_DB_PATH = path.join(DATA_DIR, 'processed_messages.json');
+if (!fs.existsSync(PROCESSED_DB_PATH)) {
+  fs.writeFileSync(PROCESSED_DB_PATH, JSON.stringify([], null, 2));
+}
+
+function readProcessedSet() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(PROCESSED_DB_PATH, 'utf8'));
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function markMessagesProcessed(ids) {
+  const set = readProcessedSet();
+  for (const id of ids) set.add(id);
+  fs.writeFileSync(PROCESSED_DB_PATH, JSON.stringify(Array.from(set), null, 2));
 }
 
 function isImageAttachment(att) {
@@ -1006,6 +1040,11 @@ function isImageAttachment(att) {
   if (att.contentType && att.contentType.toLowerCase().startsWith('image/')) return true;
   const name = (att.name || '').toLowerCase();
   return /\.(png|jpe?g|webp|gif)(\?|$)/i.test(name);
+}
+
+function getAttachmentRole(att) {
+  const ratio = att.width && att.height ? att.width / att.height : 1;
+  return ratio >= 1.25 ? 'banner' : 'avatar';
 }
 
 /**
@@ -1019,8 +1058,7 @@ function classifyImageAttachments(attachments) {
 
   if (images.length === 1) {
     const img = images[0];
-    const ratio = img.width && img.height ? img.width / img.height : 1;
-    return ratio >= 1.25
+    return getAttachmentRole(img) === 'banner'
       ? { bannerAtt: img, avatarAtt: null }
       : { bannerAtt: null, avatarAtt: img };
   }
@@ -1034,33 +1072,185 @@ function classifyImageAttachments(attachments) {
     : { bannerAtt: second, avatarAtt: first };
 }
 
+/**
+ * تجميع رسائل الروم بترتيبها الزمني (من الأقدم للأحدث):
+ * - إذا كانت الرسالة فيها صورتان تُعالج معاً مباشرة.
+ * - إذا كانت الرسالة فردية (افاتار) والتي تليها مباشرة فردية (بنر) — أو العكس —
+ *   يدمجهما البوت تلقائياً في إمبد واحد بناءً على المقاسات.
+ */
+function groupChannelImageMessages(messagesChronological, processedSet) {
+  const imageMessages = [];
+  for (const msg of messagesChronological) {
+    if (!msg || msg.author?.bot) continue;
+    if (processedSet.has(msg.id)) continue;
+    const imgs = Array.from(msg.attachments.values()).filter(isImageAttachment);
+    if (imgs.length === 0) continue;
+    imageMessages.push({ msg, imgs });
+  }
+
+  const groups = [];
+  let i = 0;
+  while (i < imageMessages.length) {
+    const curr = imageMessages[i];
+
+    if (curr.imgs.length >= 2) {
+      const { bannerAtt, avatarAtt } = classifyImageAttachments(curr.imgs);
+      groups.push({
+        bannerAtt,
+        avatarAtt,
+        executorId: curr.msg.author.id,
+        sourceIds: [curr.msg.id],
+      });
+      i += 1;
+      continue;
+    }
+
+    const currAtt = curr.imgs[0];
+    const currRole = getAttachmentRole(currAtt);
+
+    if (i + 1 < imageMessages.length && imageMessages[i + 1].imgs.length === 1) {
+      const next = imageMessages[i + 1];
+      const nextAtt = next.imgs[0];
+      const nextRole = getAttachmentRole(nextAtt);
+
+      if (currRole !== nextRole) {
+        groups.push({
+          bannerAtt: currRole === 'banner' ? currAtt : nextAtt,
+          avatarAtt: currRole === 'avatar' ? currAtt : nextAtt,
+          executorId: curr.msg.author.id,
+          sourceIds: [curr.msg.id, next.msg.id],
+        });
+        i += 2;
+        continue;
+      }
+    }
+
+    groups.push({
+      bannerAtt: currRole === 'banner' ? currAtt : null,
+      avatarAtt: currRole === 'avatar' ? currAtt : null,
+      executorId: curr.msg.author.id,
+      sourceIds: [curr.msg.id],
+    });
+    i += 1;
+  }
+
+  return groups;
+}
+
+async function upgradePermanentDownloadNow(sentMsg, job) {
+  if (!job.rawEntries || job.rawEntries.length === 0) return;
+  try {
+    const zipBuffer = createUtf8ZipBuffer(job.rawEntries);
+    const permanentZipUrl = await uploadPermanentFile(
+      zipBuffer,
+      'barq-pack.zip',
+      'application/zip'
+    );
+    if (!permanentZipUrl) return;
+
+    await sentMsg.edit({
+      flags: MessageFlags.IsComponentsV2,
+      components: buildComponents({
+        previewUrl: `attachment://${job.previewFilename}`,
+        executorId: job.executorId,
+        postId: job.postId,
+        permanentZipUrl,
+      }),
+      allowedMentions: { parse: [] },
+    });
+    console.log(`[avt] تم ترقية زر التحميل الدائم بنجاح (${job.postId})`);
+  } catch (bgErr) {
+    console.warn('[avt] تعذر ترقية الرابط الدائم:', bgErr.message);
+  }
+}
+
 function upgradePermanentDownloadInBackground(sentMsg, job) {
   if (!job.rawEntries || job.rawEntries.length === 0) return;
-  (async () => {
-    try {
-      const zipBuffer = createUtf8ZipBuffer(job.rawEntries);
-      const permanentZipUrl = await uploadPermanentFile(
-        zipBuffer,
-        'barq-pack.zip',
-        'application/zip'
-      );
-      if (!permanentZipUrl) return;
+  upgradePermanentDownloadNow(sentMsg, job).catch(() => {});
+}
 
-      await sentMsg.edit({
-        flags: MessageFlags.IsComponentsV2,
-        components: buildComponents({
-          previewUrl: `attachment://${job.previewFilename}`,
-          executorId: job.executorId,
-          postId: job.postId,
-          permanentZipUrl,
-        }),
-        allowedMentions: { parse: [] },
-      });
-      console.log(`[avt] تم ترقية زر التحميل الدائم بنجاح (${job.postId})`);
-    } catch (bgErr) {
-      console.warn('[avt] تعذر ترقية الرابط الدائم بالخلفية:', bgErr.message);
+let activeSyncState = { running: false, stopRequested: false };
+
+async function fetchAllChannelMessages(channel, maxMessages = 3000) {
+  const all = [];
+  let beforeId = undefined;
+
+  while (all.length < maxMessages) {
+    const batch = await channel.messages.fetch({
+      limit: 100,
+      ...(beforeId ? { before: beforeId } : {}),
+    });
+    if (batch.size === 0) break;
+    const arr = Array.from(batch.values());
+    all.push(...arr);
+    beforeId = arr[arr.length - 1].id;
+    if (batch.size < 100) break;
+    await new Promise((r) => setTimeout(r, 350));
+  }
+
+  // ترتيب زمني من الأقدم إلى الأحدث
+  all.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  return all;
+}
+
+async function runChannelBatchSync(channel, maxEmbeds = null) {
+  if (activeSyncState.running) {
+    return { alreadyRunning: true, created: 0, total: 0 };
+  }
+
+  activeSyncState = { running: true, stopRequested: false };
+  let created = 0;
+  let failed = 0;
+
+  try {
+    console.log(`[sync] بدء فحص رسائل الروم ${channel.id} ...`);
+    const allMessages = await fetchAllChannelMessages(channel);
+    const processedSet = readProcessedSet();
+    let groups = groupChannelImageMessages(allMessages, processedSet);
+
+    if (maxEmbeds && maxEmbeds > 0) {
+      groups = groups.slice(0, maxEmbeds);
     }
-  })();
+
+    const total = groups.length;
+    console.log(`[sync] تم العثور على ${total} إمبد جاهز للتحويل (بدون حذف أي رسالة قديمة).`);
+
+    for (let idx = 0; idx < total; idx++) {
+      if (activeSyncState.stopRequested) {
+        console.log(`[sync] تم إيقاف التصفية يدوياً عند ${created}/${total}.`);
+        break;
+      }
+
+      const g = groups[idx];
+      try {
+        console.log(
+          `[sync] (${idx + 1}/${total}) تحويل ${g.bannerAtt && g.avatarAtt ? 'افاتار + بنر' : g.bannerAtt ? 'بنر' : 'افاتار'}...`
+        );
+        const job = await buildEmbedJob({
+          bannerAtt: g.bannerAtt,
+          avatarAtt: g.avatarAtt,
+          executorId: g.executorId,
+        });
+        const sentMsg = await channel.send(job.payload);
+        // ترقية زر التحميل الدائم بالتسلسل للحفاظ على استقرار الرام (256MB)
+        await upgradePermanentDownloadNow(sentMsg, job);
+        markMessagesProcessed(g.sourceIds);
+        created += 1;
+      } catch (itemErr) {
+        failed += 1;
+        console.error(`[sync] تعذر تحويل العنصر ${idx + 1}:`, itemErr.message);
+      }
+
+      // فاصل زمني هادئ لتفادي Rate Limit ديسكورد وتخفيف الضغط على الاستضافة
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+
+    console.log(`[sync] اكتملت التصفية: نجح ${created} من ${total} (فشل ${failed}).`);
+    return { alreadyRunning: false, created, total, failed, stopped: activeSyncState.stopRequested };
+  } finally {
+    activeSyncState.running = false;
+    activeSyncState.stopRequested = false;
+  }
 }
 
 async function syncSlashCommands() {
@@ -1077,10 +1267,12 @@ async function syncSlashCommands() {
     for (const guildId of guildIds) {
       await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: cmdBody });
     }
-    console.log(`تم تفعيل الأوامر /${config.slashCommand} و /setroom فوراً في ${guildIds.size} سيرفر.`);
+    console.log(
+      `تم تفعيل الأوامر /${config.slashCommand} و /setroom و /sync فوراً في ${guildIds.size} سيرفر.`
+    );
   } else {
     await rest.put(Routes.applicationCommands(clientId), { body: cmdBody });
-    console.log(`تم تفعيل الأوامر /${config.slashCommand} و /setroom عالمياً.`);
+    console.log(`تم تفعيل الأوامر /${config.slashCommand} و /setroom و /sync عالمياً.`);
   }
 }
 
@@ -1117,7 +1309,29 @@ client.on('shardError', (err) => {
   console.error('[shard error]', err.message);
 });
 
-// الرصد التلقائي للروم المحدد: أي رسالة تحتوي على صورة أو صورتين تتحول فوراً إلى إمبد برق
+// مخزن مؤقت لمدة 5 ثوانٍ لدمج الرسالة الفردية (افاتار) مع الرسالة التالية لها مباشرة (بنر)
+const pendingSingleUploads = new Map();
+
+async function publishLivePair({ channel, bannerAtt, avatarAtt, executorId, sourceMessages }) {
+  const job = await buildEmbedJob({
+    bannerAtt,
+    avatarAtt,
+    executorId,
+  });
+
+  const sentMsg = await channel.send(job.payload);
+  markMessagesProcessed(sourceMessages.map((m) => m.id));
+
+  if (config.deleteSourceMessage === true) {
+    for (const m of sourceMessages) {
+      await m.delete().catch(() => {});
+    }
+  }
+
+  upgradePermanentDownloadInBackground(sentMsg, job);
+}
+
+// الرصد التلقائي للروم المحدد + أوامر نصية سريعة (!sync و !stopsync)
 client.on('messageCreate', async (message) => {
   try {
     if (!message.guild || message.author.bot) return;
@@ -1125,27 +1339,123 @@ client.on('messageCreate', async (message) => {
     const watchChannelId = getWatchChannelId(message.guild.id);
     if (!watchChannelId || message.channel.id !== watchChannelId) return;
 
-    const attachments = Array.from(message.attachments.values());
-    const { bannerAtt, avatarAtt } = classifyImageAttachments(attachments);
-    if (!bannerAtt && !avatarAtt) return;
+    const text = (message.content || '').trim().toLowerCase();
 
-    console.log(
-      `[auto] استلام ${bannerAtt && avatarAtt ? 'صورتين (بنر + افاتار)' : bannerAtt ? 'بنر' : 'افاتار'} من ${message.author.tag}`
-    );
-
-    const job = await buildEmbedJob({
-      bannerAtt,
-      avatarAtt,
-      executorId: message.author.id,
-    });
-
-    const sentMsg = await message.channel.send(job.payload);
-
-    if (config.deleteSourceMessage !== false) {
-      await message.delete().catch(() => {});
+    // أمر نصي مباشر !stopsync لإيقاف التصفية الجارية
+    if (text === '!stopsync') {
+      const canManage = message.member?.permissions?.has(PermissionFlagsBits.ManageChannels);
+      if (!canManage) return;
+      if (activeSyncState.running) {
+        activeSyncState.stopRequested = true;
+        await message.react('🛑').catch(() => {});
+      }
+      return;
     }
 
-    upgradePermanentDownloadInBackground(sentMsg, job);
+    // أمر نصي مباشر !sync لتصفية كل الرسائل القديمة في الروم بدون حذفها
+    if (text === '!sync' || text.startsWith('!sync ')) {
+      const canManage = message.member?.permissions?.has(PermissionFlagsBits.ManageChannels);
+      if (!canManage) return;
+      const limitArg = Number.parseInt(text.split(/\s+/)[1] || '', 10);
+      const maxEmbeds = Number.isFinite(limitArg) && limitArg > 0 ? limitArg : null;
+
+      if (activeSyncState.running) {
+        await message.react('⏳').catch(() => {});
+        return;
+      }
+
+      await message.react('⚡').catch(() => {});
+      const result = await runChannelBatchSync(message.channel, maxEmbeds);
+      await message.react(result.created > 0 ? '✅' : 'ℹ️').catch(() => {});
+      return;
+    }
+
+    const images = Array.from(message.attachments.values()).filter(isImageAttachment);
+    if (images.length === 0) return;
+
+    const pairKey = `${message.channel.id}:${message.author.id}`;
+
+    // إذا أرسل المستخدم صورتين معاً في رسالة واحدة: نشر فوري
+    if (images.length >= 2) {
+      const existing = pendingSingleUploads.get(pairKey);
+      if (existing) {
+        clearTimeout(existing.timer);
+        pendingSingleUploads.delete(pairKey);
+        await publishLivePair({
+          channel: existing.channel,
+          bannerAtt: existing.role === 'banner' ? existing.att : null,
+          avatarAtt: existing.role === 'avatar' ? existing.att : null,
+          executorId: existing.message.author.id,
+          sourceMessages: [existing.message],
+        });
+      }
+
+      const { bannerAtt, avatarAtt } = classifyImageAttachments(images);
+      console.log(`[auto] استلام صورتين (بنر + افاتار) من ${message.author.tag}`);
+      await publishLivePair({
+        channel: message.channel,
+        bannerAtt,
+        avatarAtt,
+        executorId: message.author.id,
+        sourceMessages: [message],
+      });
+      return;
+    }
+
+    // إذا أرسل صورة واحدة: ننتظر 5 ثوانٍ لو أرسل بعدها مباشرة الصورة المكملة (افاتار + بنر)
+    const currAtt = images[0];
+    const currRole = getAttachmentRole(currAtt);
+    const pending = pendingSingleUploads.get(pairKey);
+
+    if (pending && pending.role !== currRole) {
+      clearTimeout(pending.timer);
+      pendingSingleUploads.delete(pairKey);
+      console.log(`[auto] دمج رسالتين متتاليتين (افاتار + بنر) من ${message.author.tag}`);
+      await publishLivePair({
+        channel: message.channel,
+        bannerAtt: currRole === 'banner' ? currAtt : pending.att,
+        avatarAtt: currRole === 'avatar' ? currAtt : pending.att,
+        executorId: message.author.id,
+        sourceMessages: [pending.message, message],
+      });
+      return;
+    }
+
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingSingleUploads.delete(pairKey);
+      await publishLivePair({
+        channel: pending.channel,
+        bannerAtt: pending.role === 'banner' ? pending.att : null,
+        avatarAtt: pending.role === 'avatar' ? pending.att : null,
+        executorId: pending.message.author.id,
+        sourceMessages: [pending.message],
+      });
+    }
+
+    const timer = setTimeout(async () => {
+      pendingSingleUploads.delete(pairKey);
+      try {
+        console.log(`[auto] استلام ${currRole === 'banner' ? 'بنر' : 'افاتار'} من ${message.author.tag}`);
+        await publishLivePair({
+          channel: message.channel,
+          bannerAtt: currRole === 'banner' ? currAtt : null,
+          avatarAtt: currRole === 'avatar' ? currAtt : null,
+          executorId: message.author.id,
+          sourceMessages: [message],
+        });
+      } catch (timerErr) {
+        console.error('[auto] خطأ في نشر الصورة الفردية:', timerErr);
+      }
+    }, 5000);
+
+    pendingSingleUploads.set(pairKey, {
+      att: currAtt,
+      role: currRole,
+      message,
+      channel: message.channel,
+      timer,
+    });
   } catch (err) {
     console.error('[auto] خطأ أثناء معالجة رسالة الروم التلقائي:', err);
   }
@@ -1156,6 +1466,35 @@ client.on('interactionCreate', async (interaction) => {
     `[interaction] type=${interaction.type} name=${interaction.commandName || interaction.customId || 'unknown'} user=${interaction.user?.tag}`
   );
   try {
+    if (interaction.isChatInputCommand() && interaction.commandName === 'sync') {
+      if (activeSyncState.running) {
+        return interaction.reply({
+          content: 'التصفية شغالة حالياً بالفعل! لإيقافها اكتب `!stopsync` في الروم.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      const maxEmbeds = interaction.options.getInteger('الحد');
+      const watchId = getWatchChannelId(interaction.guildId) || interaction.channelId;
+      const targetChannel =
+        (watchId && (await client.channels.fetch(watchId).catch(() => null))) ||
+        interaction.channel;
+
+      await interaction.reply({
+        content: `بدأت تصفية رسائل <#${targetChannel.id}> ودمج كل افاتار مع بنره تلقائياً **بدون حذف أي رسالة قديمة**.\n*(لإيقاف العملية بأي وقت اكتب \`!stopsync\` في الروم)*`,
+        flags: MessageFlags.Ephemeral,
+      });
+
+      const result = await runChannelBatchSync(targetChannel, maxEmbeds);
+      await interaction
+        .followUp({
+          content: `✔ اكتملت التصفية في <#${targetChannel.id}>: تم إنشاء **${result.created}** إمبد من أصل **${result.total}** بدون حذف أي رسالة قديمة.`,
+          flags: MessageFlags.Ephemeral,
+        })
+        .catch(() => {});
+      return;
+    }
+
     if (interaction.isChatInputCommand() && interaction.commandName === 'setroom') {
       const enabled = interaction.options.getBoolean('تفعيل');
       if (enabled === false) {
