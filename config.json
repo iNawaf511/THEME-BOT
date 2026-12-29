@@ -2,6 +2,7 @@
   "botName": "برق",
   "slashCommand": "avt",
   "watchChannelId": "1567001669471047750",
+  "vaultChannelId": "1587487187732005146",
   "allowedRoleId": "1097800649854431302",
   "deleteSourceMessage": true,
   "telegramBridge": {

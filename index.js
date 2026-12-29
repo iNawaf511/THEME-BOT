@@ -162,6 +162,10 @@ const ALLOWED_ROLE_ID = String(
   process.env.ALLOWED_ROLE_ID || config.allowedRoleId || '1097800649854431302'
 ).trim();
 
+const VAULT_CHANNEL_ID = String(
+  process.env.VAULT_CHANNEL_ID || config.vaultChannelId || '1587487187732005146'
+).trim();
+
 function isAuthorizedBotUser(guild, member, userId) {
   if (!guild) return false;
   const uid = userId || member?.id || member?.user?.id;
@@ -1056,7 +1060,109 @@ async function getTemplateImage() {
   return cachedTemplateImg;
 }
 
-function buildComponents({ previewUrl, executorId, postId }) {
+async function getVaultChannel() {
+  if (!VAULT_CHANNEL_ID) return null;
+  try {
+    const ch =
+      client.channels.cache.get(VAULT_CHANNEL_ID) ||
+      (await client.channels.fetch(VAULT_CHANNEL_ID));
+    if (ch && ch.isTextBased?.()) return ch;
+  } catch (err) {
+    console.error(`[vault] تعذر الوصول إلى الروم المخفي (${VAULT_CHANNEL_ID}):`, err.message);
+  }
+  return null;
+}
+
+async function saveFilesToVaultChannel(postId, entries) {
+  if (!entries || entries.length === 0) return [];
+  const vaultCh = await getVaultChannel();
+  if (!vaultCh) {
+    console.warn(`[vault] الروم المخفي (${VAULT_CHANNEL_ID}) غير متاح للحفظ.`);
+    return [];
+  }
+
+  const MAX_MSG_BYTES = 9_500_000;
+  const totalBytes = entries.reduce((sum, e) => sum + e.data.length, 0);
+  const toAtt = (e, idx) => {
+    const asciiName =
+      e.role === 'banner'
+        ? `banner.${e.ext}`
+        : e.role === 'avatar'
+          ? `avatar.${e.ext}`
+          : `file-${idx + 1}.${e.ext}`;
+    return new AttachmentBuilder(e.data, { name: asciiName });
+  };
+
+  try {
+    if (entries.length <= 1 || totalBytes <= MAX_MSG_BYTES) {
+      const msg = await vaultCh.send({
+        content: `برق | \`${postId}\``,
+        files: entries.map((e, idx) => toAtt(e, idx)),
+      });
+      return [msg.id];
+    }
+
+    const msgIds = [];
+    for (let i = 0; i < entries.length; i++) {
+      const msg = await vaultCh.send({
+        content: `برق | \`${postId}\` (${i + 1}/${entries.length})`,
+        files: [toAtt(entries[i], i)],
+      });
+      msgIds.push(msg.id);
+    }
+    return msgIds;
+  } catch (err) {
+    console.error(`[vault] فشل رفع ملفات المنشور ${postId} إلى الروم المخفي:`, err.message);
+    return [];
+  }
+}
+
+async function loadFilesFromVaultChannel(vaultMsgIds) {
+  if (!Array.isArray(vaultMsgIds) || vaultMsgIds.length === 0) return [];
+  const vaultCh = await getVaultChannel();
+  if (!vaultCh) return [];
+
+  const collected = [];
+  for (const msgId of vaultMsgIds) {
+    if (!msgId) continue;
+    try {
+      const msg = await vaultCh.messages.fetch(msgId);
+      const attachments = Array.from(msg.attachments.values());
+      for (const att of attachments) {
+        const lower = (att.name || '').toLowerCase();
+        const ext = getExtension(att.name || 'image.png', att.contentType || '');
+        const isBanner = lower.startsWith('banner');
+        const isAvatar = lower.startsWith('avatar');
+        const role = isBanner ? 'banner' : isAvatar ? 'avatar' : 'image';
+        const data = await fetchBuffer(att.url, 20000);
+        if (!data || data.length === 0) continue;
+        const zipName = isBanner
+          ? `${config.naming.bannerPrefix}.${ext}`
+          : isAvatar
+            ? `${config.naming.avatarPrefix}.${ext}`
+            : att.name || `image.${ext}`;
+        const discordName = isBanner
+          ? `barq-banner.${ext}`
+          : isAvatar
+            ? `barq-avatar.${ext}`
+            : `barq-${collected.length + 1}.${ext}`;
+        collected.push({ role, ext, zipName, discordName, data });
+      }
+    } catch (err) {
+      console.error(`[vault] فشل قراءة الرسالة ${msgId} من الروم المخفي:`, err.message);
+    }
+  }
+
+  // ترتيب ثابت دائماً: البنر أولاً ثم الأفاتار
+  collected.sort((a, b) => {
+    const rank = (r) => (r === 'banner' ? 0 : r === 'avatar' ? 1 : 2);
+    return rank(a.role) - rank(b.role);
+  });
+
+  return collected;
+}
+
+function buildComponents({ previewUrl, executorId, postId, vaultMsgIds = [] }) {
   const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
   const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
 
@@ -1089,13 +1195,18 @@ function buildComponents({ previewUrl, executorId, postId }) {
   const downloadEmoji = config.button?.downloadEmoji || '💾';
   const previewLabel = config.button?.previewLabel || 'معاينة';
 
+  const idSuffix =
+    Array.isArray(vaultMsgIds) && vaultMsgIds.length > 0
+      ? `${postId}|v:${vaultMsgIds.join(',')}`
+      : postId;
+
   const downloadButton = new ButtonBuilder()
-    .setCustomId(`barq_dl:${postId}`)
+    .setCustomId(`barq_dl:${idSuffix}`)
     .setEmoji(downloadEmoji)
     .setStyle(ButtonStyle.Secondary);
 
   const previewButton = new ButtonBuilder()
-    .setCustomId(`barq_pv:${postId}`)
+    .setCustomId(`barq_pv:${idSuffix}`)
     .setLabel(previewLabel)
     .setStyle(ButtonStyle.Secondary);
 
@@ -1112,6 +1223,7 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
 
   const savedFiles = [];
   const rawEntries = [];
+  const vaultEntries = [];
   let bannerData = null;
   let avatarData = null;
 
@@ -1133,6 +1245,7 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'banner', renamedName, localFile });
     rawEntries.push({ name: renamedName, data: result.buffer });
+    vaultEntries.push({ role: 'banner', ext: result.ext, renamedName, data: result.buffer });
     bannerData = { buffer: result.buffer, animated, img: result.img };
   }
 
@@ -1154,8 +1267,12 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
     fs.writeFileSync(localFile, result.buffer);
     savedFiles.push({ role: 'avatar', renamedName, localFile });
     rawEntries.push({ name: renamedName, data: result.buffer });
+    vaultEntries.push({ role: 'avatar', ext: result.ext, renamedName, data: result.buffer });
     avatarData = { buffer: result.buffer, animated, img: result.img };
   }
+
+  // حفظ نسخة دائمة في الروم المخفي (1587487187732005146) بحيث تعمل الأزرار للأبد حتى بعد النشر أو حذف قرص الاستضافة
+  const vaultMsgIds = await saveFilesToVaultChannel(postId, vaultEntries);
 
   const zipBuffer = rawEntries.length > 0 ? createUtf8ZipBuffer(rawEntries) : null;
   const localZipFile = zipBuffer ? path.join(postFolder, 'barq-pack.zip') : null;
@@ -1165,6 +1282,7 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
 
   savePostRecord(postId, savedFiles, {
     zipFile: localZipFile,
+    vaultMsgIds,
   });
 
   const tplImg = await getTemplateImage();
@@ -1240,13 +1358,16 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
       previewUrl: `attachment://${previewFilename}`,
       executorId,
       postId,
+      vaultMsgIds,
     }),
     files: [previewAttachment],
     allowedMentions: { parse: [] },
   };
 
-  console.log(`[avt] تم تجهيز القالب وحفظه في data/uploads/${postId} خلال ${Date.now() - startedAt}ms`);
-  return { payload, postId, previewFilename, executorId, rawEntries };
+  console.log(
+    `[avt] تم تجهيز القالب وحفظه (vault=${vaultMsgIds.join(',') || 'none'} | local=data/uploads/${postId}) خلال ${Date.now() - startedAt}ms`
+  );
+  return { payload, postId, previewFilename, executorId, rawEntries, vaultMsgIds };
 }
 
 const client = new Client({
@@ -2567,6 +2688,10 @@ function inspectEmbedForRepair(msg) {
   const [existingPostId, legacyToken] = payloadPart.split('|');
   const postId = existingPostId || crypto.randomBytes(6).toString('hex');
 
+  if (legacyToken && legacyToken.startsWith('v:')) {
+    return { needsRepair: false };
+  }
+
   const localCheck = loadLocalFilesForPost(postId);
   const hasCleanLocalButtons =
     dlCid === `barq_dl:${postId}` &&
@@ -2763,6 +2888,12 @@ client.once('clientReady', async () => {
   const envWatch = (process.env.WATCH_CHANNEL_ID || config.watchChannelId || '').trim();
   if (envWatch) {
     console.log(`[auto] الرصد التلقائي مفعّل للروم: ${envWatch}`);
+  }
+  const vaultCh = await getVaultChannel();
+  if (vaultCh) {
+    console.log(`[vault] الروم المخفي جاهز للحفظ والاسترجاع: #${vaultCh.name || vaultCh.id} (${vaultCh.id})`);
+  } else if (VAULT_CHANNEL_ID) {
+    console.warn(`[vault] تنبيه: تعذر الوصول إلى الروم المخفي (${VAULT_CHANNEL_ID}) — تأكد من صلاحيات البوت فيه.`);
   }
   startTelegramPoller();
   try {
@@ -3191,18 +3322,40 @@ client.on('interactionCreate', async (interaction) => {
       interaction.isButton() &&
       (interaction.customId.startsWith('barq_pv:') || interaction.customId.startsWith('barq_dl:'))
     ) {
-      // تثبيت الرد فوراً خلال أقل من ثانية لمنع خطأ انتهاء المهلة (3 ثوانٍ) أثناء رفع الملفات
+      // تثبيت الرد فوراً خلال أقل من ثانية لمنع خطأ انتهاء المهلة (3 ثوانٍ) أثناء جلب أو رفع الملفات
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       const isDownload = interaction.customId.startsWith('barq_dl:');
       const payloadPart = interaction.customId.slice(interaction.customId.indexOf(':') + 1);
-      const [postId, packToken] = payloadPart.split('|');
+      const [postId, metaPart = ''] = payloadPart.split('|');
+
+      const vaultIdsFromButton = metaPart.startsWith('v:')
+        ? metaPart
+            .slice(2)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      const packToken = metaPart.startsWith('v:') ? '' : metaPart;
 
       const local = loadLocalFilesForPost(postId);
-      let fileBuffers = local.files
-        .map((f) => {
+      let fileItems = local.files
+        .map((f, idx) => {
           try {
-            return { name: f.renamedName, data: fs.readFileSync(f.localFile) };
+            const data = fs.readFileSync(f.localFile);
+            const ext = getExtension(f.localFile || f.renamedName || 'image.png');
+            const discordName =
+              f.role === 'banner'
+                ? `barq-banner.${ext}`
+                : f.role === 'avatar'
+                  ? `barq-avatar.${ext}`
+                  : `barq-${idx + 1}.${ext}`;
+            return {
+              role: f.role || 'image',
+              zipName: f.renamedName || discordName,
+              discordName,
+              data,
+            };
           } catch {
             return null;
           }
@@ -3219,10 +3372,60 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       // إذا كان ملف الـ ZIP موجوداً في data/uploads بدون صور مفكوكة، نفكه محلياً لزر المعاينة
-      if (fileBuffers.length === 0 && localZipBuf && localZipBuf.length > 0) {
+      if (fileItems.length === 0 && localZipBuf && localZipBuf.length > 0) {
         const unpacked = extractUtf8ZipBuffer(localZipBuf);
         if (unpacked.length > 0) {
-          fileBuffers = unpacked.map((e) => ({ name: e.name, data: e.data }));
+          fileItems = unpacked.map((e, idx) => {
+            const ext = getExtension(e.name || 'image.png');
+            return {
+              role: idx === 0 ? 'banner' : idx === 1 ? 'avatar' : 'image',
+              zipName: e.name,
+              discordName: `barq-${idx + 1}.${ext}`,
+              data: e.data,
+            };
+          });
+        }
+      }
+
+      // 1) إذا لم توجد الملفات محلياً (مثلاً بعد نشر جديد في الاستضافة)، نجلبها مباشرة من الروم المخفي
+      const vaultMsgIds =
+        vaultIdsFromButton.length > 0
+          ? vaultIdsFromButton
+          : Array.isArray(local.record?.vaultMsgIds)
+            ? local.record.vaultMsgIds
+            : [];
+
+      if (fileItems.length === 0 && vaultMsgIds.length > 0) {
+        const vaultFiles = await loadFilesFromVaultChannel(vaultMsgIds);
+        if (vaultFiles.length > 0) {
+          fileItems = vaultFiles;
+          // حفظ نسخة كاش محلية سريعة لطلبات لاحقة
+          try {
+            const postFolder = path.join(UPLOADS_DIR, postId);
+            fs.mkdirSync(postFolder, { recursive: true });
+            const cachedList = [];
+            for (let i = 0; i < vaultFiles.length; i++) {
+              const vf = vaultFiles[i];
+              const fname =
+                vf.role === 'banner'
+                  ? `banner.${vf.ext}`
+                  : vf.role === 'avatar'
+                    ? `avatar.${vf.ext}`
+                    : `file-${i + 1}.${vf.ext}`;
+              const localFile = path.join(postFolder, fname);
+              fs.writeFileSync(localFile, vf.data);
+              cachedList.push({ role: vf.role, renamedName: vf.zipName, localFile });
+            }
+            const builtZip = createUtf8ZipBuffer(
+              vaultFiles.map((vf) => ({ name: vf.zipName, data: vf.data }))
+            );
+            const cachedZipPath = path.join(postFolder, 'barq-pack.zip');
+            fs.writeFileSync(cachedZipPath, builtZip);
+            localZipBuf = builtZip;
+            savePostRecord(postId, cachedList, { zipFile: cachedZipPath, vaultMsgIds });
+          } catch {
+            // لا نوقف الرد لو فشل الكاش المحلي
+          }
         }
       }
 
@@ -3232,28 +3435,28 @@ client.on('interactionCreate', async (interaction) => {
         const totalBytes = items.reduce((sum, it) => sum + it.data.length, 0);
         if (items.length <= 1 || totalBytes <= MAX_MSG_BYTES) {
           await interaction.editReply({
-            files: items.map((it) => new AttachmentBuilder(it.data, { name: it.name })),
+            files: items.map((it) => new AttachmentBuilder(it.data, { name: it.discordName })),
           });
           return;
         }
         await interaction.editReply({
-          files: [new AttachmentBuilder(items[0].data, { name: items[0].name })],
+          files: [new AttachmentBuilder(items[0].data, { name: items[0].discordName })],
         });
         for (let i = 1; i < items.length; i++) {
           await interaction.followUp({
-            files: [new AttachmentBuilder(items[i].data, { name: items[i].name })],
+            files: [new AttachmentBuilder(items[i].data, { name: items[i].discordName })],
             flags: MessageFlags.Ephemeral,
           });
         }
       };
 
-      // 1) الإرسال المباشر من مجلد data/uploads
+      // 2) الإرسال للمستخدم (معاينة أو تحميل ZIP)
       if (isDownload) {
         const zipBufToSend =
           localZipBuf && localZipBuf.length > 0
             ? localZipBuf
-            : fileBuffers.length > 0
-              ? createUtf8ZipBuffer(fileBuffers)
+            : fileItems.length > 0
+              ? createUtf8ZipBuffer(fileItems.map((it) => ({ name: it.zipName, data: it.data })))
               : null;
 
         if (zipBufToSend && zipBufToSend.length > 0) {
@@ -3263,17 +3466,17 @@ client.on('interactionCreate', async (interaction) => {
             });
             return;
           }
-          if (fileBuffers.length > 0) {
-            await sendEphemeralBuffers(fileBuffers);
+          if (fileItems.length > 0) {
+            await sendEphemeralBuffers(fileItems);
             return;
           }
         }
-      } else if (fileBuffers.length > 0) {
-        await sendEphemeralBuffers(fileBuffers);
+      } else if (fileItems.length > 0) {
+        await sendEphemeralBuffers(fileItems);
         return;
       }
 
-      // 2) محاولة أخيرة للروابط القديمة جداً (إن كان فيها رابط قديم ما زال يعمل) وحفظها في data
+      // 3) محاولة أخيرة للروابط القديمة جداً (إن كان فيها رابط قديم ما زال يعمل)
       let legacyZipBuf = null;
       const legacyUrl = decodePermanentToken(packToken);
       if (legacyUrl) {
@@ -3285,19 +3488,7 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       if (legacyZipBuf && legacyZipBuf.length > 0) {
-        const postFolder = path.join(UPLOADS_DIR, postId);
-        fs.mkdirSync(postFolder, { recursive: true });
-        const localZipPath = path.join(postFolder, 'barq-pack.zip');
-        fs.writeFileSync(localZipPath, legacyZipBuf);
         const extracted = extractUtf8ZipBuffer(legacyZipBuf);
-        const saved = extracted.map((entry, idx) => {
-          const ext = (entry.name.split('.').pop() || 'png').toLowerCase();
-          const localFile = path.join(postFolder, `file-${idx + 1}.${ext}`);
-          fs.writeFileSync(localFile, entry.data);
-          return { role: 'image', renamedName: entry.name, localFile };
-        });
-        savePostRecord(postId, saved, { zipFile: localZipPath });
-
         if (isDownload && legacyZipBuf.length <= 9_500_000) {
           await interaction.editReply({
             files: [new AttachmentBuilder(legacyZipBuf, { name: `barq-${postId}.zip` })],
@@ -3305,16 +3496,21 @@ client.on('interactionCreate', async (interaction) => {
           return;
         }
         if (extracted.length > 0) {
-          await sendEphemeralBuffers(extracted.map((e) => ({ name: e.name, data: e.data })));
+          await sendEphemeralBuffers(
+            extracted.map((e, idx) => ({
+              discordName: `barq-${idx + 1}.${getExtension(e.name || 'image.png')}`,
+              data: e.data,
+            }))
+          );
           return;
         }
       }
 
       console.warn(
-        `[btn] لم يتم العثور على ملفات للمنشور postId=${postId} داخل ${path.join(UPLOADS_DIR, postId)}`
+        `[btn] لم يتم العثور على ملفات للمنشور postId=${postId} (vaultIds=${vaultMsgIds.join(',') || 'none'})`
       );
       await interaction.editReply({
-        content: 'الملفات غير موجودة في مجلد data لهذا المنشور.',
+        content: 'الملفات غير موجودة لهذا المنشور (قد يكون منشوراً قديماً قبل ربط الروم المخفي).',
       });
     }
   } catch (err) {
