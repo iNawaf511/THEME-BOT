@@ -47,6 +47,12 @@ if (!fs.existsSync(POSTS_DB_PATH)) {
 if (!fs.existsSync(SETTINGS_DB_PATH)) {
   fs.writeFileSync(SETTINGS_DB_PATH, JSON.stringify({}, null, 2));
 }
+try {
+  const savedFolders = fs.readdirSync(UPLOADS_DIR).length;
+  console.log(`[data] المسار=${UPLOADS_DIR} | عدد المنشورات المحفوظة=${savedFolders}`);
+} catch {
+  // ignore
+}
 
 function readSettingsDb() {
   try {
@@ -186,6 +192,14 @@ function savePostRecord(postId, files, extra = {}) {
   fs.writeFileSync(POSTS_DB_PATH, JSON.stringify(db, null, 2));
 }
 
+function resolveLocalUploadPath(postId, rawPath) {
+  if (!rawPath) return null;
+  if (fs.existsSync(rawPath)) return rawPath;
+  const fallback = path.join(UPLOADS_DIR, postId, path.basename(rawPath));
+  if (fs.existsSync(fallback)) return fallback;
+  return null;
+}
+
 function loadLocalFilesForPost(postId) {
   if (!postId) return { files: [], zipFile: null, record: null };
   const db = readPostsDb();
@@ -194,15 +208,16 @@ function loadLocalFilesForPost(postId) {
 
   if (record && Array.isArray(record.files)) {
     for (const f of record.files) {
-      if (f?.localFile && fs.existsSync(f.localFile)) {
-        files.push(f);
+      const resolved = resolveLocalUploadPath(postId, f?.localFile);
+      if (resolved) {
+        files.push({ ...f, localFile: resolved });
       }
     }
   }
 
-  let zipFile = record?.zipFile && fs.existsSync(record.zipFile) ? record.zipFile : null;
+  let zipFile = resolveLocalUploadPath(postId, record?.zipFile);
 
-  // فحص مجلد data/uploads/<postId> مباشرة حتى لو لم يكن مسجلاً في posts.json
+  // فحص مجلد data/uploads/<postId> مباشرة حتى لو تغيّر المسار المطلق أو لم يكن مسجلاً في posts.json
   const folder = path.join(UPLOADS_DIR, postId);
   if (fs.existsSync(folder)) {
     try {
@@ -234,6 +249,12 @@ function loadLocalFilesForPost(postId) {
       // ignore
     }
   }
+
+  // الحفاظ على الترتيب الثابت دائماً: البنر أولاً ثم الافاتار
+  files.sort((a, b) => {
+    const rank = (r) => (r === 'banner' ? 0 : r === 'avatar' ? 1 : 2);
+    return rank(a.role) - rank(b.role);
+  });
 
   return { files, zipFile, record };
 }
@@ -3170,64 +3191,105 @@ client.on('interactionCreate', async (interaction) => {
       interaction.isButton() &&
       (interaction.customId.startsWith('barq_pv:') || interaction.customId.startsWith('barq_dl:'))
     ) {
+      // تثبيت الرد فوراً خلال أقل من ثانية لمنع خطأ انتهاء المهلة (3 ثوانٍ) أثناء رفع الملفات
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
       const isDownload = interaction.customId.startsWith('barq_dl:');
       const payloadPart = interaction.customId.slice(interaction.customId.indexOf(':') + 1);
       const [postId, packToken] = payloadPart.split('|');
 
       const local = loadLocalFilesForPost(postId);
-      const existingLocalFiles = local.files;
+      let fileBuffers = local.files
+        .map((f) => {
+          try {
+            return { name: f.renamedName, data: fs.readFileSync(f.localFile) };
+          } catch {
+            return null;
+          }
+        })
+        .filter((f) => f && f.data && f.data.length > 0);
 
-      // 1) إذا كانت الملفات موجودة في داتا البوت (data/uploads) -> رد فوري
-      if (isDownload) {
-        if (local.zipFile && fs.existsSync(local.zipFile)) {
-          await interaction.reply({
-            files: [new AttachmentBuilder(local.zipFile, { name: `barq-${postId}.zip` })],
-            flags: MessageFlags.Ephemeral,
+      let localZipBuf = null;
+      if (local.zipFile && fs.existsSync(local.zipFile)) {
+        try {
+          localZipBuf = fs.readFileSync(local.zipFile);
+        } catch {
+          localZipBuf = null;
+        }
+      }
+
+      // إذا كان ملف الـ ZIP موجوداً في data/uploads بدون صور مفكوكة، نفكه محلياً لزر المعاينة
+      if (fileBuffers.length === 0 && localZipBuf && localZipBuf.length > 0) {
+        const unpacked = extractUtf8ZipBuffer(localZipBuf);
+        if (unpacked.length > 0) {
+          fileBuffers = unpacked.map((e) => ({ name: e.name, data: e.data }));
+        }
+      }
+
+      // دالة إرسال نظيفة تحترم حد ديسكورد (9.5MB للرسالة الواحدة) وتقسّم تلقائياً لو الملفين كبار
+      const sendEphemeralBuffers = async (items) => {
+        const MAX_MSG_BYTES = 9_500_000;
+        const totalBytes = items.reduce((sum, it) => sum + it.data.length, 0);
+        if (items.length <= 1 || totalBytes <= MAX_MSG_BYTES) {
+          await interaction.editReply({
+            files: items.map((it) => new AttachmentBuilder(it.data, { name: it.name })),
           });
           return;
         }
-        if (existingLocalFiles.length > 0) {
-          const zipBuf = createUtf8ZipBuffer(
-            existingLocalFiles.map((f) => ({
-              name: f.renamedName,
-              data: fs.readFileSync(f.localFile),
-            }))
-          );
-          await interaction.reply({
-            files: [new AttachmentBuilder(zipBuf, { name: `barq-${postId}.zip` })],
-            flags: MessageFlags.Ephemeral,
-          });
-          return;
-        }
-      } else if (existingLocalFiles.length > 0) {
-        await interaction.reply({
-          files: existingLocalFiles.map(
-            (f) => new AttachmentBuilder(f.localFile, { name: f.renamedName })
-          ),
-          flags: MessageFlags.Ephemeral,
+        await interaction.editReply({
+          files: [new AttachmentBuilder(items[0].data, { name: items[0].name })],
         });
+        for (let i = 1; i < items.length; i++) {
+          await interaction.followUp({
+            files: [new AttachmentBuilder(items[i].data, { name: items[i].name })],
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+      };
+
+      // 1) الإرسال المباشر من مجلد data/uploads
+      if (isDownload) {
+        const zipBufToSend =
+          localZipBuf && localZipBuf.length > 0
+            ? localZipBuf
+            : fileBuffers.length > 0
+              ? createUtf8ZipBuffer(fileBuffers)
+              : null;
+
+        if (zipBufToSend && zipBufToSend.length > 0) {
+          if (zipBufToSend.length <= 9_500_000) {
+            await interaction.editReply({
+              files: [new AttachmentBuilder(zipBufToSend, { name: `barq-${postId}.zip` })],
+            });
+            return;
+          }
+          if (fileBuffers.length > 0) {
+            await sendEphemeralBuffers(fileBuffers);
+            return;
+          }
+        }
+      } else if (fileBuffers.length > 0) {
+        await sendEphemeralBuffers(fileBuffers);
         return;
       }
 
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-      // 2) محاولة استرجاع من رابط قديم إن وجد وحفظه مباشرة في مجلد data
-      let zipBuf = null;
+      // 2) محاولة أخيرة للروابط القديمة جداً (إن كان فيها رابط قديم ما زال يعمل) وحفظها في data
+      let legacyZipBuf = null;
       const legacyUrl = decodePermanentToken(packToken);
       if (legacyUrl) {
         try {
-          zipBuf = await fetchBuffer(legacyUrl, 12000);
+          legacyZipBuf = await fetchBuffer(legacyUrl, 12000);
         } catch {
-          zipBuf = null;
+          legacyZipBuf = null;
         }
       }
 
-      if (zipBuf && zipBuf.length > 0) {
+      if (legacyZipBuf && legacyZipBuf.length > 0) {
         const postFolder = path.join(UPLOADS_DIR, postId);
         fs.mkdirSync(postFolder, { recursive: true });
         const localZipPath = path.join(postFolder, 'barq-pack.zip');
-        fs.writeFileSync(localZipPath, zipBuf);
-        const extracted = extractUtf8ZipBuffer(zipBuf);
+        fs.writeFileSync(localZipPath, legacyZipBuf);
+        const extracted = extractUtf8ZipBuffer(legacyZipBuf);
         const saved = extracted.map((entry, idx) => {
           const ext = (entry.name.split('.').pop() || 'png').toLowerCase();
           const localFile = path.join(postFolder, `file-${idx + 1}.${ext}`);
@@ -3236,22 +3298,23 @@ client.on('interactionCreate', async (interaction) => {
         });
         savePostRecord(postId, saved, { zipFile: localZipPath });
 
-        if (isDownload) {
+        if (isDownload && legacyZipBuf.length <= 9_500_000) {
           await interaction.editReply({
-            files: [new AttachmentBuilder(zipBuf, { name: `barq-${postId}.zip` })],
+            files: [new AttachmentBuilder(legacyZipBuf, { name: `barq-${postId}.zip` })],
           });
           return;
         }
         if (extracted.length > 0) {
-          await interaction.editReply({
-            files: extracted.map((entry) => new AttachmentBuilder(entry.data, { name: entry.name })),
-          });
+          await sendEphemeralBuffers(extracted.map((e) => ({ name: e.name, data: e.data })));
           return;
         }
       }
 
+      console.warn(
+        `[btn] لم يتم العثور على ملفات للمنشور postId=${postId} داخل ${path.join(UPLOADS_DIR, postId)}`
+      );
       await interaction.editReply({
-        content: 'الملفات غير متوفرة حالياً.',
+        content: 'الملفات غير موجودة في مجلد data لهذا المنشور.',
       });
     }
   } catch (err) {
