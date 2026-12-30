@@ -3144,7 +3144,104 @@ async function fetchDecodablePinterestImage(rawUrl) {
   return null;
 }
 
+// جلسة بنترست المباشرة (www.pinterest.com) — أسرع وأثبت على سيرفرات الاستضافة بدون حظر DuckDuckGo
+let pinterestSessionCache = { csrf: '', cookie: '', fetchedAt: 0 };
+let ddgBlockedUntil = 0;
+
+async function getPinterestDirectSession(forceRefresh = false) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    pinterestSessionCache.csrf &&
+    now - pinterestSessionCache.fetchedAt < 20 * 60 * 1000
+  ) {
+    return pinterestSessionCache;
+  }
+  const home = await fetch('https://www.pinterest.com/', {
+    headers: { 'User-Agent': PIN_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+    signal: AbortSignal.timeout(10000),
+  });
+  const setCookies =
+    typeof home.headers.getSetCookie === 'function'
+      ? home.headers.getSetCookie()
+      : [home.headers.get('set-cookie') || ''];
+  const cookie = setCookies
+    .map((c) => String(c || '').split(';')[0].trim())
+    .filter(Boolean)
+    .join('; ');
+  const csrf = (cookie.match(/csrftoken=([^;]+)/) || [])[1] || '';
+  if (csrf) {
+    pinterestSessionCache = { csrf, cookie, fetchedAt: now };
+  }
+  return pinterestSessionCache;
+}
+
+async function fetchPinterestSearchDirect(query, retryAuth = true) {
+  const session = await getPinterestDirectSession(false);
+  if (!session.csrf) return [];
+
+  const data = JSON.stringify({
+    options: { query, scope: 'pins', page_size: 30, rsources: [] },
+    context: {},
+  });
+  const apiUrl = `https://www.pinterest.com/resource/BaseSearchResource/get/?source_url=${encodeURIComponent(
+    '/search/pins/?q=' + encodeURIComponent(query)
+  )}&data=${encodeURIComponent(data)}`;
+
+  const res = await fetch(apiUrl, {
+    headers: {
+      'User-Agent': PIN_UA,
+      Accept: 'application/json, text/javascript, */*, q=0.01',
+      'X-Requested-With': 'XMLHttpRequest',
+      'X-CSRFToken': session.csrf,
+      'X-Pinterest-AppState': 'active',
+      'X-Pinterest-PWS-Handler': 'www/search/[scope].js',
+      Referer: 'https://www.pinterest.com/',
+      Cookie: session.cookie,
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (res.status === 403 && retryAuth) {
+    await getPinterestDirectSession(true);
+    return fetchPinterestSearchDirect(query, false);
+  }
+  if (!res.ok) {
+    console.warn(`[pin] pinterest direct status=${res.status} q="${query}"`);
+    return [];
+  }
+
+  const json = await res.json().catch(() => null);
+  const results = Array.isArray(json?.resource_response?.data?.results)
+    ? json.resource_response.data.results
+    : [];
+
+  const out = [];
+  for (const p of results) {
+    const imgObj = p?.images?.orig || p?.images?.['736x'] || null;
+    const url = String(imgObj?.url || '').split('?')[0];
+    if (!url || !/^https?:\/\/i\.pinimg\.com\//i.test(url)) continue;
+    if (!/\.(?:jpg|jpeg|png|gif)$/i.test(url)) continue;
+    if (url.includes('facebook_share') || url.includes('/avatars/')) continue;
+
+    const meta = {
+      title: `${p?.grid_title || ''} ${p?.title || ''} ${p?.description || ''} ${p?.seo_alt_text || ''}`,
+      url: p?.link || '',
+      image: url,
+    };
+    if (!isAllowedPinterestResult(meta)) continue;
+
+    out.push({
+      url,
+      w: Number(imgObj?.width || 0),
+      h: Number(imgObj?.height || 0),
+    });
+  }
+  return out;
+}
+
 async function fetchPinterestSearchViaDdg(query, layout = '') {
+  if (Date.now() < ddgBlockedUntil) return [];
   const fullQ = `site:pinterest.com ${query} ${PIN_NEGATIVE_QUERY_SUFFIX}`;
   const pageRes = await fetch(
     `https://duckduckgo.com/?q=${encodeURIComponent(fullQ)}&iax=images&ia=images&kp=1`,
@@ -3153,11 +3250,18 @@ async function fetchPinterestSearchViaDdg(query, layout = '') {
       signal: AbortSignal.timeout(10000),
     }
   );
-  if (!pageRes.ok) return [];
+  if (!pageRes.ok) {
+    ddgBlockedUntil = Date.now() + 15 * 60 * 1000;
+    console.warn(`[pin] duckduckgo blocked (page status=${pageRes.status}) — التبديل لمحرك بنترست المباشر.`);
+    return [];
+  }
   const html = await pageRes.text();
   const vqdMatch =
     html.match(/vqd=([0-9a-zA-Z_-]+)/) || html.match(/vqd:\s*["']([^"']+)["']/);
-  if (!vqdMatch) return [];
+  if (!vqdMatch) {
+    ddgBlockedUntil = Date.now() + 15 * 60 * 1000;
+    return [];
+  }
 
   const f = layout ? `,,,layout:${layout},` : ',,,,';
   const apiUrl = `https://duckduckgo.com/i.js?l=us-en&o=json&q=${encodeURIComponent(
@@ -3172,7 +3276,10 @@ async function fetchPinterestSearchViaDdg(query, layout = '') {
     },
     signal: AbortSignal.timeout(10000),
   });
-  if (!apiRes.ok) return [];
+  if (!apiRes.ok) {
+    ddgBlockedUntil = Date.now() + 15 * 60 * 1000;
+    return [];
+  }
   const json = await apiRes.json().catch(() => null);
   const results = Array.isArray(json?.results) ? json.results : [];
 
@@ -3190,6 +3297,65 @@ async function fetchPinterestSearchViaDdg(query, layout = '') {
       w: Number(item.width || 0),
       h: Number(item.height || 0),
     }));
+}
+
+async function fetchWallhavenFallback(query) {
+  try {
+    const cleanQ = query
+      .replace(/\b(banner|header|pfp|icon|twitter|gif|real|photo|photography)\b/gi, '')
+      .trim()
+      .split(/\s+/)
+      .slice(0, 3)
+      .join(' ');
+    if (!cleanQ) return [];
+    // categories=100 (صور واقعية عامة بدون أنمي وبدون أشخاص/بنات) | purity=100 (آمن تماماً 100%)
+    const url = `https://wallhaven.cc/api/v1/search?q=${encodeURIComponent(
+      cleanQ
+    )}&categories=100&purity=100&sorting=relevance`;
+    const r = await fetch(url, {
+      headers: { 'User-Agent': PIN_UA },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return [];
+    const j = await r.json().catch(() => null);
+    const list = Array.isArray(j?.data) ? j.data : [];
+    return list
+      .filter((x) => x?.path && /\.(?:jpg|jpeg|png)$/i.test(x.path))
+      .map((x) => ({
+        url: x.path,
+        w: Number(x.dimension_x || 0),
+        h: Number(x.dimension_y || 0),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchPinterestSearchImages(query, layout = '') {
+  // 1) المحرك الأساسي: البحث المباشر في بنترست (www.pinterest.com) — يعمل بثبات على الاستضافة
+  let directItems = [];
+  try {
+    const pinQ =
+      layout === 'Wide' && !/\b(header|banner|horizontal|wallpaper|gif)\b/i.test(query)
+        ? `${query} twitter header`
+        : query;
+    directItems = await fetchPinterestSearchDirect(pinQ);
+  } catch (err) {
+    console.warn(`[pin] تعذر البحث المباشر في بنترست (${query}):`, err.message);
+  }
+  if (directItems.length > 0) return directItems;
+
+  // 2) بديل 1: DuckDuckGo (إن لم يكن محظوراً على IP الاستضافة)
+  let ddgItems = [];
+  try {
+    ddgItems = await fetchPinterestSearchViaDdg(query, layout);
+  } catch {
+    ddgItems = [];
+  }
+  if (ddgItems.length > 0) return ddgItems;
+
+  // 3) بديل 2: Wallhaven SFW للتصوير الواقعي
+  return fetchWallhavenFallback(query);
 }
 
 async function fetchPinterestBoardUrls(boardUrl) {
@@ -3346,70 +3512,88 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
   let squareItems = [];
 
   try {
-    wideItems = await fetchPinterestSearchViaDdg(topicObj.bannerQ, 'Wide');
+    wideItems = await fetchPinterestSearchImages(topicObj.bannerQ, 'Wide');
   } catch {
     wideItems = [];
   }
-  await new Promise((r) => setTimeout(r, 450));
+  await new Promise((r) => setTimeout(r, 350));
   try {
-    squareItems = await fetchPinterestSearchViaDdg(topicObj.avatarQ, 'Square');
+    squareItems = await fetchPinterestSearchImages(topicObj.avatarQ, 'Square');
   } catch {
     squareItems = [];
   }
 
+  // إن أرجع البحث العريض بعض الصور المربعة/الطولية نضمها لمخزون الأفاتار والعكس أيضاً
+  const combinedForBanner = [...wideItems, ...squareItems];
+  const combinedForAvatar = [...squareItems, ...wideItems];
+
   const banners = shuffleInPlace(
-    wideItems.filter((it) => {
+    combinedForBanner.filter((it) => {
       const h = extractPinHash(it.url);
       if (!h || usedHashes.has(h)) return false;
-      if (it.w && it.h) return it.w >= 550 && it.h >= 220 && it.w / it.h >= 1.22;
+      if (it.w && it.h) return it.w >= 480 && it.h >= 180 && it.w / it.h >= 1.15;
       return true;
     })
   );
 
   const avatars = shuffleInPlace(
-    squareItems.filter((it) => {
+    combinedForAvatar.filter((it) => {
       const h = extractPinHash(it.url);
       if (!h || usedHashes.has(h)) return false;
       if (it.w && it.h) {
         const ratio = it.w / it.h;
-        return it.w >= 350 && it.h >= 350 && ratio >= 0.72 && ratio <= 1.38;
+        // بنترست مليء بصور الأفاتار المربعة والطولية (2:3 و 3:4) — تُقصّ دائرياً بدقة داخل القالب
+        return it.w >= 260 && it.h >= 260 && ratio >= 0.48 && ratio <= 1.45;
       }
       return true;
     })
   );
 
-  if (banners.length === 0 || avatars.length === 0) return pairs;
+  if (banners.length === 0 || avatars.length === 0) {
+    console.log(
+      `[pin] موضوع "${topicObj.label}": wide=${wideItems.length} square=${squareItems.length} -> banners=${banners.length} avatars=${avatars.length}`
+    );
+    return pairs;
+  }
 
   // نفحص مجموعة صغيرة من الأفاتار أولاً لمطابقة أقرب درجة لونية مع كل بنر
   const avatarPool = [];
   const avatarTarget = Math.min(avatars.length, maxPairs * 3 + 3);
+  const seenAvatarPoolHashes = new Set();
   for (const avCand of avatars) {
     if (pinGenState.stopRequested) break;
     if (avatarPool.length >= avatarTarget) break;
     const h = extractPinHash(avCand.url);
-    if (!h || usedHashes.has(h)) continue;
+    if (!h || usedHashes.has(h) || seenAvatarPoolHashes.has(h)) continue;
     const dec = await fetchDecodablePinterestImage(avCand.url);
     if (!dec) continue;
     const ratio = dec.img.width / dec.img.height;
-    if (dec.img.width < 320 || dec.img.height < 320 || ratio < 0.65 || ratio > 1.5) continue;
+    if (dec.img.width < 260 || dec.img.height < 260 || ratio < 0.45 || ratio > 1.55) continue;
+    seenAvatarPoolHashes.add(h);
     avatarPool.push({ ...dec, hash: h });
   }
 
   if (avatarPool.length === 0) return pairs;
 
+  const seenBannerHashes = new Set();
   for (const bnCand of banners) {
     if (pinGenState.stopRequested) break;
     if (pairs.length >= maxPairs || avatarPool.length === 0) break;
     const bh = extractPinHash(bnCand.url);
-    if (!bh || usedHashes.has(bh)) continue;
+    if (!bh || usedHashes.has(bh) || seenBannerHashes.has(bh)) continue;
+    seenBannerHashes.add(bh);
     const decBanner = await fetchDecodablePinterestImage(bnCand.url);
     if (!decBanner) continue;
-    if (decBanner.img.width < 520 || decBanner.img.height < 200 || decBanner.img.width <= decBanner.img.height * 1.12) {
+    if (
+      decBanner.img.width < 460 ||
+      decBanner.img.height < 170 ||
+      decBanner.img.width <= decBanner.img.height * 1.12
+    ) {
       continue;
     }
 
     // اختيار أقرب أفاتار في التدرج اللوني لنفس الموضوع
-    let bestIdx = 0;
+    let bestIdx = -1;
     let bestDist = Infinity;
     for (let i = 0; i < avatarPool.length; i++) {
       if (avatarPool[i].hash === bh) continue;
@@ -3419,6 +3603,7 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
         bestIdx = i;
       }
     }
+    if (bestIdx === -1) continue;
     const chosenAvatar = avatarPool.splice(bestIdx, 1)[0];
     if (!chosenAvatar || chosenAvatar.hash === bh) continue;
 
@@ -3439,6 +3624,7 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
     await new Promise((r) => setImmediate(r));
   }
 
+  console.log(`[pin] موضوع "${topicObj.label}": تم تجهيز ${pairs.length} بروفايلات متناسقة.`);
   return pairs;
 }
 
