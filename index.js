@@ -166,6 +166,20 @@ const VAULT_CHANNEL_ID = String(
   process.env.VAULT_CHANNEL_ID || config.vaultChannelId || '1587487187732005146'
 ).trim();
 
+const PIN_APPROVAL_CHANNEL_ID = String(
+  process.env.PIN_APPROVAL_CHANNEL_ID ||
+    config.pinterest?.approvalChannelId ||
+    '1587974113501118534'
+).trim();
+const PIN_USED_DB_PATH = path.join(DATA_DIR, 'pin_used.json');
+const PIN_BATCHES_DB_PATH = path.join(DATA_DIR, 'pin_batches.json');
+if (!fs.existsSync(PIN_USED_DB_PATH)) {
+  fs.writeFileSync(PIN_USED_DB_PATH, JSON.stringify([], null, 2));
+}
+if (!fs.existsSync(PIN_BATCHES_DB_PATH)) {
+  fs.writeFileSync(PIN_BATCHES_DB_PATH, JSON.stringify({}, null, 2));
+}
+
 function isAuthorizedBotUser(guild, member, userId) {
   if (!guild) return false;
   const uid = userId || member?.id || member?.user?.id;
@@ -2882,6 +2896,797 @@ async function repairOldEmbedsInChannel(channel, { silent = false } = {}) {
   }
 }
 
+// ============================================================================
+// نظام اقتراحات بنترست (بحث المجالات والمسلسلات + بوردات بنترست + روم الموافقة)
+// ============================================================================
+
+const PIN_CURATED_TOPICS = [
+  { label: 'Breaking Bad', bannerQ: 'breaking bad aesthetic banner header', avatarQ: 'breaking bad walter white pfp icon' },
+  { label: 'Peaky Blinders', bannerQ: 'peaky blinders aesthetic banner header', avatarQ: 'thomas shelby peaky blinders pfp icon' },
+  { label: 'Game of Thrones', bannerQ: 'game of thrones dark aesthetic banner', avatarQ: 'game of thrones jon snow daenerys pfp' },
+  { label: 'Vikings', bannerQ: 'vikings ragnar aesthetic banner header', avatarQ: 'ragnar lothbrok vikings pfp icon' },
+  { label: 'The Sopranos', bannerQ: 'the sopranos aesthetic vintage header', avatarQ: 'tony soprano aesthetic pfp icon' },
+  { label: 'Better Call Saul', bannerQ: 'better call saul cinematography banner', avatarQ: 'saul goodman aesthetic pfp icon' },
+  { label: 'Prison Break', bannerQ: 'prison break aesthetic banner header', avatarQ: 'michael scofield prison break pfp' },
+  { label: 'Money Heist', bannerQ: 'la casa de papel money heist aesthetic banner', avatarQ: 'money heist berlin professor pfp' },
+  { label: 'Stranger Things', bannerQ: 'stranger things neon dark aesthetic banner', avatarQ: 'stranger things aesthetic pfp icon' },
+  { label: 'Dexter', bannerQ: 'dexter morgan dark aesthetic banner', avatarQ: 'dexter morgan aesthetic pfp icon' },
+  { label: 'The Walking Dead', bannerQ: 'the walking dead dark aesthetic banner', avatarQ: 'rick grimes daryl dixon pfp icon' },
+  { label: 'Succession', bannerQ: 'succession hbo luxury aesthetic banner', avatarQ: 'kendall roy succession aesthetic pfp' },
+  { label: 'Dark Netflix', bannerQ: 'dark netflix moody aesthetic banner', avatarQ: 'dark netflix aesthetic pfp icon' },
+  { label: 'Arcane', bannerQ: 'arcane jinx vi aesthetic banner header', avatarQ: 'arcane jinx vi ekko pfp icon' },
+  { label: 'The Batman', bannerQ: 'the batman 2022 dark aesthetic banner', avatarQ: 'robert pattinson batman dark pfp' },
+  { label: 'Joker', bannerQ: 'joker cinematic dark aesthetic banner', avatarQ: 'joker aesthetic pfp icon' },
+  { label: 'Interstellar', bannerQ: 'interstellar space aesthetic banner header', avatarQ: 'interstellar aesthetic dark pfp' },
+  { label: 'Fight Club', bannerQ: 'fight club aesthetic banner header', avatarQ: 'tyler durden fight club pfp icon' },
+  { label: 'John Wick', bannerQ: 'john wick neon dark aesthetic banner', avatarQ: 'john wick keanu reeves pfp icon' },
+  { label: 'The Godfather', bannerQ: 'the godfather classic aesthetic banner', avatarQ: 'al pacino michael corleone pfp' },
+  { label: 'Scarface', bannerQ: 'scarface tony montana aesthetic banner', avatarQ: 'tony montana scarface pfp icon' },
+  { label: 'Spider-Man', bannerQ: 'spiderman dark aesthetic banner header', avatarQ: 'spiderman miles morales pfp icon' },
+  { label: 'Dune', bannerQ: 'dune desert cinematic aesthetic banner', avatarQ: 'paul atreides dune aesthetic pfp' },
+  { label: 'Blade Runner 2049', bannerQ: 'blade runner 2049 neon aesthetic banner', avatarQ: 'blade runner 2049 ryan gosling pfp' },
+  { label: 'Attack on Titan', bannerQ: 'attack on titan dark aesthetic banner', avatarQ: 'eren yeager levi ackerman pfp icon' },
+  { label: 'Jujutsu Kaisen', bannerQ: 'jujutsu kaisen gojo sukuna banner header', avatarQ: 'gojo satoru toji sukuna pfp icon' },
+  { label: 'Berserk', bannerQ: 'berserk guts dark manga aesthetic banner', avatarQ: 'guts berserk dark manga pfp icon' },
+  { label: 'Death Note', bannerQ: 'death note dark aesthetic banner header', avatarQ: 'light yagami l lawliet pfp icon' },
+  { label: 'Demon Slayer', bannerQ: 'demon slayer aesthetic banner header', avatarQ: 'demon slayer dark aesthetic pfp' },
+  { label: 'One Piece', bannerQ: 'one piece zoro luffy aesthetic banner', avatarQ: 'roronoa zoro luffy aesthetic pfp' },
+  { label: 'Naruto', bannerQ: 'itachi sasuke uchiha dark banner header', avatarQ: 'itachi uchiha sasuke dark pfp icon' },
+  { label: 'Chainsaw Man', bannerQ: 'chainsaw man dark manga aesthetic banner', avatarQ: 'aki makima denji chainsaw man pfp' },
+  { label: 'Vinland Saga', bannerQ: 'vinland saga thorfinn aesthetic banner', avatarQ: 'thorfinn vinland saga pfp icon' },
+  { label: 'Tokyo Ghoul', bannerQ: 'tokyo ghoul kaneki dark aesthetic banner', avatarQ: 'kaneki ken tokyo ghoul dark pfp' },
+  { label: 'Bleach', bannerQ: 'bleach ichigo aizen dark aesthetic banner', avatarQ: 'aizen ichigo bleach dark pfp icon' },
+  { label: 'Hunter x Hunter', bannerQ: 'hunter x hunter killua chrollo banner', avatarQ: 'killua chrollo hisoka dark pfp' },
+  { label: 'Solo Leveling', bannerQ: 'solo leveling sung jin woo dark banner', avatarQ: 'sung jin woo solo leveling pfp' },
+  { label: 'Dark Luxury', bannerQ: 'dark luxury aesthetic black gold banner', avatarQ: 'dark luxury aesthetic black pfp' },
+  { label: 'Black Minimal', bannerQ: 'black minimalist aesthetic header banner', avatarQ: 'black minimalist aesthetic pfp icon' },
+  { label: 'Cyberpunk Neon', bannerQ: 'cyberpunk neon city night aesthetic banner', avatarQ: 'cyberpunk neon dark aesthetic pfp' },
+  { label: 'Night Rain', bannerQ: 'moody night rain aesthetic city banner', avatarQ: 'moody night rain dark aesthetic pfp' },
+  { label: 'Gothic Dark', bannerQ: 'gothic dark art aesthetic banner header', avatarQ: 'gothic dark aesthetic pfp icon' },
+  { label: 'Monochrome Noir', bannerQ: 'black and white noir aesthetic banner', avatarQ: 'black and white monochrome pfp icon' },
+  { label: 'Retro Vintage', bannerQ: 'retro 90s film vintage aesthetic banner', avatarQ: 'retro 90s vintage aesthetic pfp' },
+  { label: 'Supercars Night', bannerQ: 'black supercar night aesthetic banner', avatarQ: 'black luxury car night aesthetic pfp' },
+  { label: 'JDM Tokyo', bannerQ: 'jdm car tokyo night aesthetic banner', avatarQ: 'jdm car drift night aesthetic pfp' },
+  { label: 'Football', bannerQ: 'football stadium night aesthetic banner', avatarQ: 'cristiano ronaldo messi aesthetic pfp' },
+  { label: 'Elden Ring', bannerQ: 'elden ring dark fantasy aesthetic banner', avatarQ: 'elden ring knight dark fantasy pfp' },
+  { label: 'Red Dead 2', bannerQ: 'red dead redemption 2 aesthetic banner', avatarQ: 'arthur morgan red dead pfp icon' },
+  { label: 'Desert Night', bannerQ: 'arabian desert night stars aesthetic banner', avatarQ: 'desert moon night dark aesthetic pfp' },
+];
+
+const PIN_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+let pinGenState = { running: false, stopRequested: false };
+const pinPublishActiveBatches = new Set();
+
+function getPinterestSettings() {
+  const settings = readSettingsDb();
+  const saved = settings.pinterest || {};
+  const defaults = config.pinterest || {};
+  const boards = Array.isArray(saved.boards)
+    ? saved.boards
+    : Array.isArray(defaults.boards)
+      ? defaults.boards
+      : [];
+  return {
+    approvalChannelId: String(
+      saved.approvalChannelId || PIN_APPROVAL_CHANNEL_ID || '1587974113501118534'
+    ).trim(),
+    enabled: typeof saved.enabled === 'boolean' ? saved.enabled : defaults.enabled !== false,
+    profilesPerRun: Number(defaults.profilesPerRun || 100),
+    batchSize: Number(defaults.batchSize || 10),
+    boards,
+    lastSlotKey: saved.lastSlotKey || '',
+  };
+}
+
+function savePinterestSettings(partial) {
+  const settings = readSettingsDb();
+  settings.pinterest = {
+    ...(settings.pinterest || {}),
+    ...partial,
+  };
+  saveSettingsDb(settings);
+}
+
+function extractPinHash(url) {
+  if (!url || typeof url !== 'string') return '';
+  const m = url.match(/\/([0-9a-f]{32})\./i);
+  if (m) return m[1].toLowerCase();
+  return url.split('?')[0].toLowerCase();
+}
+
+function readPinUsedSet() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(PIN_USED_DB_PATH, 'utf8'));
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function markPinHashesUsed(urls) {
+  const set = readPinUsedSet();
+  for (const u of urls) {
+    const h = extractPinHash(u);
+    if (h) set.add(h);
+  }
+  const arr = Array.from(set);
+  // نحتفظ بآخر 25,000 هاش لمنع تضخم ملف JSON مع منع التكرار لشهور طويلة
+  const trimmed = arr.length > 25000 ? arr.slice(arr.length - 25000) : arr;
+  fs.writeFileSync(PIN_USED_DB_PATH, JSON.stringify(trimmed));
+}
+
+function readPinBatchesDb() {
+  try {
+    return JSON.parse(fs.readFileSync(PIN_BATCHES_DB_PATH, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function savePinBatchRecord(batchId, record) {
+  const db = readPinBatchesDb();
+  db[batchId] = record;
+  // نحتفظ بآخر 120 دفعة محلياً (النسخة الدائمة أيضاً محفوظة في الروم المخفي)
+  const keys = Object.keys(db);
+  if (keys.length > 120) {
+    keys.sort((a, b) => (db[a]?.createdAt || 0) - (db[b]?.createdAt || 0));
+    for (const oldKey of keys.slice(0, keys.length - 120)) {
+      delete db[oldKey];
+    }
+  }
+  fs.writeFileSync(PIN_BATCHES_DB_PATH, JSON.stringify(db, null, 2));
+}
+
+function normalizePinterestBoardUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (!/^https?:\/\//i.test(s)) s = `https://www.pinterest.com/${s.replace(/^\/+/, '')}`;
+  try {
+    const u = new URL(s);
+    if (!/pinterest\./i.test(u.hostname)) return '';
+    const parts = u.pathname.split('/').filter(Boolean);
+    if (parts.length < 2) return '';
+    return `https://www.pinterest.com/${parts[0]}/${parts[1].replace(/\.rss$/i, '')}/`;
+  } catch {
+    return '';
+  }
+}
+
+function buildPinUrlCandidates(rawUrl) {
+  const clean = String(rawUrl || '').split('?')[0];
+  if (!clean) return [];
+  const list = [];
+  if (/\/(?:236x|474x|564x)\//i.test(clean)) {
+    list.push(clean.replace(/\/(?:236x|474x|564x)\//i, '/originals/'));
+    list.push(clean.replace(/\/(?:236x|474x|564x)\//i, '/736x/'));
+    list.push(clean);
+  } else if (/\/736x\//i.test(clean)) {
+    list.push(clean.replace(/\/736x\//i, '/originals/'));
+    list.push(clean);
+  } else if (/\/originals\//i.test(clean)) {
+    list.push(clean);
+    list.push(clean.replace(/\/originals\//i, '/736x/'));
+  } else {
+    list.push(clean);
+  }
+  return Array.from(new Set(list));
+}
+
+function computeAvgColor(img) {
+  const { width, height, data } = img;
+  const stepX = Math.max(1, Math.floor(width / 16));
+  const stepY = Math.max(1, Math.floor(height / 16));
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let n = 0;
+  for (let y = 0; y < height; y += stepY) {
+    for (let x = 0; x < width; x += stepX) {
+      const idx = (y * width + x) * 4;
+      r += data[idx];
+      g += data[idx + 1];
+      b += data[idx + 2];
+      n++;
+    }
+  }
+  if (!n) return [128, 128, 128];
+  return [r / n, g / n, b / n];
+}
+
+function colorDistance(c1, c2) {
+  const dr = c1[0] - c2[0];
+  const dg = c1[1] - c2[1];
+  const db = c1[2] - c2[2];
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+async function fetchDecodablePinterestImage(rawUrl) {
+  const candidates = buildPinUrlCandidates(rawUrl);
+  for (const url of candidates) {
+    try {
+      const buf = await fetchBuffer(url, 12000);
+      if (!buf || buf.length < 4096 || buf.length > 8_500_000) continue;
+      if (!isPngBuffer(buf) && !isJpegBuffer(buf)) continue;
+      const img = await decodeImageBuffer(buf, url, url);
+      if (!img || !img.width || !img.height) continue;
+      const ext = isPngBuffer(buf) ? 'png' : 'jpg';
+      return { url, ext, img, avg: computeAvgColor(img) };
+    } catch {
+      // نجرب النسخة التالية (مثلاً 736x)
+    }
+  }
+  return null;
+}
+
+async function fetchPinterestSearchViaDdg(query, layout = '') {
+  const fullQ = `site:pinterest.com ${query}`;
+  const pageRes = await fetch(
+    `https://duckduckgo.com/?q=${encodeURIComponent(fullQ)}&iax=images&ia=images`,
+    {
+      headers: { 'User-Agent': PIN_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+      signal: AbortSignal.timeout(10000),
+    }
+  );
+  if (!pageRes.ok) return [];
+  const html = await pageRes.text();
+  const vqdMatch =
+    html.match(/vqd=([0-9a-zA-Z_-]+)/) || html.match(/vqd:\s*["']([^"']+)["']/);
+  if (!vqdMatch) return [];
+
+  const f = layout ? `,,,layout:${layout},` : ',,,,';
+  const apiUrl = `https://duckduckgo.com/i.js?l=us-en&o=json&q=${encodeURIComponent(
+    fullQ
+  )}&vqd=${encodeURIComponent(vqdMatch[1])}&f=${encodeURIComponent(f)}&p=1`;
+
+  const apiRes = await fetch(apiUrl, {
+    headers: {
+      'User-Agent': PIN_UA,
+      Referer: 'https://duckduckgo.com/',
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!apiRes.ok) return [];
+  const json = await apiRes.json().catch(() => null);
+  const results = Array.isArray(json?.results) ? json.results : [];
+
+  return results
+    .filter((item) => {
+      const u = String(item?.image || '');
+      if (!/^https?:\/\/i\.pinimg\.com\//i.test(u)) return false;
+      if (!/\.(?:jpg|jpeg|png)(?:\?|$)/i.test(u)) return false;
+      if (u.includes('facebook_share') || u.includes('/avatars/')) return false;
+      return true;
+    })
+    .map((item) => ({
+      url: String(item.image).split('?')[0],
+      w: Number(item.width || 0),
+      h: Number(item.height || 0),
+    }));
+}
+
+async function fetchPinterestBoardUrls(boardUrl) {
+  const normalized = normalizePinterestBoardUrl(boardUrl);
+  if (!normalized) return [];
+  const seenHashes = new Set();
+  const urls = [];
+
+  const collectFromText = (txt) => {
+    const cleaned = String(txt || '').replace(/\\\//g, '/');
+    const matches =
+      cleaned.match(
+        /https?:\/\/i\.pinimg\.com\/(?:originals|736x|564x|474x|236x)\/[a-zA-Z0-9_/-]+\.(?:jpg|jpeg|png)/gi
+      ) || [];
+    for (const u of matches) {
+      if (u.includes('facebook_share') || u.includes('/avatars/')) continue;
+      const hash = extractPinHash(u);
+      if (!hash || seenHashes.has(hash)) continue;
+      seenHashes.add(hash);
+      urls.push(u);
+    }
+  };
+
+  try {
+    const rssUrl = normalized.replace(/\/$/, '') + '.rss';
+    const r = await fetch(rssUrl, {
+      headers: { 'User-Agent': PIN_UA },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (r.ok) collectFromText(await r.text());
+  } catch {
+    // ignore
+  }
+
+  try {
+    const r2 = await fetch(normalized, {
+      headers: { 'User-Agent': PIN_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (r2.ok) collectFromText(await r2.text());
+  } catch {
+    // ignore
+  }
+
+  return urls;
+}
+
+function shuffleInPlace(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+async function renderCompactReviewJpeg(bannerImg, avatarImg) {
+  const tplImg = await getTemplateImage();
+  const outW = 624;
+  const scale = outW / config.template.width;
+  const outH = Math.round(config.template.height * scale);
+  const scaledTpl = resizeImageBilinear(tplImg, outW, outH);
+  const composited = compositeSingleFrame(outW, outH, scaledTpl, bannerImg, avatarImg, scale);
+  return encodeJpegBuffer(composited, 82);
+}
+
+async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
+  const pairs = [];
+  let wideItems = [];
+  let squareItems = [];
+
+  try {
+    wideItems = await fetchPinterestSearchViaDdg(topicObj.bannerQ, 'Wide');
+  } catch {
+    wideItems = [];
+  }
+  await new Promise((r) => setTimeout(r, 450));
+  try {
+    squareItems = await fetchPinterestSearchViaDdg(topicObj.avatarQ, 'Square');
+  } catch {
+    squareItems = [];
+  }
+
+  const banners = shuffleInPlace(
+    wideItems.filter((it) => {
+      const h = extractPinHash(it.url);
+      if (!h || usedHashes.has(h)) return false;
+      if (it.w && it.h) return it.w >= 550 && it.h >= 220 && it.w / it.h >= 1.22;
+      return true;
+    })
+  );
+
+  const avatars = shuffleInPlace(
+    squareItems.filter((it) => {
+      const h = extractPinHash(it.url);
+      if (!h || usedHashes.has(h)) return false;
+      if (it.w && it.h) {
+        const ratio = it.w / it.h;
+        return it.w >= 350 && it.h >= 350 && ratio >= 0.72 && ratio <= 1.38;
+      }
+      return true;
+    })
+  );
+
+  if (banners.length === 0 || avatars.length === 0) return pairs;
+
+  // نفحص مجموعة صغيرة من الأفاتار أولاً لمطابقة أقرب درجة لونية مع كل بنر
+  const avatarPool = [];
+  const avatarTarget = Math.min(avatars.length, maxPairs * 3 + 3);
+  for (const avCand of avatars) {
+    if (pinGenState.stopRequested) break;
+    if (avatarPool.length >= avatarTarget) break;
+    const h = extractPinHash(avCand.url);
+    if (!h || usedHashes.has(h)) continue;
+    const dec = await fetchDecodablePinterestImage(avCand.url);
+    if (!dec) continue;
+    const ratio = dec.img.width / dec.img.height;
+    if (dec.img.width < 320 || dec.img.height < 320 || ratio < 0.65 || ratio > 1.5) continue;
+    avatarPool.push({ ...dec, hash: h });
+  }
+
+  if (avatarPool.length === 0) return pairs;
+
+  for (const bnCand of banners) {
+    if (pinGenState.stopRequested) break;
+    if (pairs.length >= maxPairs || avatarPool.length === 0) break;
+    const bh = extractPinHash(bnCand.url);
+    if (!bh || usedHashes.has(bh)) continue;
+    const decBanner = await fetchDecodablePinterestImage(bnCand.url);
+    if (!decBanner) continue;
+    if (decBanner.img.width < 520 || decBanner.img.height < 200 || decBanner.img.width <= decBanner.img.height * 1.12) {
+      continue;
+    }
+
+    // اختيار أقرب أفاتار في التدرج اللوني لنفس الموضوع
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < avatarPool.length; i++) {
+      if (avatarPool[i].hash === bh) continue;
+      const d = colorDistance(decBanner.avg, avatarPool[i].avg);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    const chosenAvatar = avatarPool.splice(bestIdx, 1)[0];
+    if (!chosenAvatar || chosenAvatar.hash === bh) continue;
+
+    const previewJpeg = await renderCompactReviewJpeg(decBanner.img, chosenAvatar.img);
+    usedHashes.add(bh);
+    usedHashes.add(chosenAvatar.hash);
+
+    pairs.push({
+      topic: topicObj.label,
+      bannerUrl: decBanner.url,
+      bannerExt: decBanner.ext,
+      avatarUrl: chosenAvatar.url,
+      avatarExt: chosenAvatar.ext,
+      previewJpeg,
+    });
+
+    await new Promise((r) => setImmediate(r));
+  }
+
+  return pairs;
+}
+
+async function collectPairsFromBoard(boardUrl, maxPairs, usedHashes) {
+  const pairs = [];
+  const urls = shuffleInPlace(await fetchPinterestBoardUrls(boardUrl));
+  if (urls.length < 2) return pairs;
+
+  const boardLabel = boardUrl
+    .replace(/^https?:\/\/[^/]+\//i, '')
+    .replace(/\/$/, '')
+    .slice(0, 32);
+
+  const bannerPool = [];
+  const avatarPool = [];
+
+  for (const rawUrl of urls) {
+    if (pinGenState.stopRequested) break;
+    if (bannerPool.length >= maxPairs * 2 && avatarPool.length >= maxPairs * 2) break;
+    const h = extractPinHash(rawUrl);
+    if (!h || usedHashes.has(h)) continue;
+    const dec = await fetchDecodablePinterestImage(rawUrl);
+    if (!dec) continue;
+    const ratio = dec.img.width / dec.img.height;
+    if (ratio >= 1.25 && dec.img.width >= 520 && dec.img.height >= 200) {
+      bannerPool.push({ ...dec, hash: h });
+    } else if (ratio >= 0.65 && ratio <= 1.35 && dec.img.width >= 320 && dec.img.height >= 320) {
+      avatarPool.push({ ...dec, hash: h });
+    }
+  }
+
+  for (const bn of bannerPool) {
+    if (pairs.length >= maxPairs || avatarPool.length === 0) break;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < avatarPool.length; i++) {
+      const d = colorDistance(bn.avg, avatarPool[i].avg);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    const av = avatarPool.splice(bestIdx, 1)[0];
+    if (!av) break;
+    const previewJpeg = await renderCompactReviewJpeg(bn.img, av.img);
+    usedHashes.add(bn.hash);
+    usedHashes.add(av.hash);
+    pairs.push({
+      topic: `بورد: ${boardLabel}`,
+      bannerUrl: bn.url,
+      bannerExt: bn.ext,
+      avatarUrl: av.url,
+      avatarExt: av.ext,
+      previewJpeg,
+    });
+    await new Promise((r) => setImmediate(r));
+  }
+
+  return pairs;
+}
+
+async function savePendingPinBatchToVault(batchId, batchPayload) {
+  const vaultCh = await getVaultChannel();
+  if (!vaultCh) return '';
+  try {
+    const jsonBuf = Buffer.from(JSON.stringify(batchPayload), 'utf8');
+    const msg = await vaultCh.send({
+      content: `دفعة مراجعة برق | \`${batchId}\` (${batchPayload.items.length} بروفايلات)`,
+      files: [new AttachmentBuilder(jsonBuf, { name: `pin-batch-${batchId}.json` })],
+    });
+    return msg.id;
+  } catch (err) {
+    console.error(`[pin] تعذر حفظ نسخة الدفعة ${batchId} بالروم المخفي:`, err.message);
+    return '';
+  }
+}
+
+async function loadPendingPinBatch(batchId, vaultBatchMsgId = '') {
+  const db = readPinBatchesDb();
+  if (db[batchId] && Array.isArray(db[batchId].items) && db[batchId].items.length > 0) {
+    return db[batchId];
+  }
+  if (vaultBatchMsgId) {
+    const vaultCh = await getVaultChannel();
+    if (vaultCh) {
+      try {
+        const msg = await vaultCh.messages.fetch(vaultBatchMsgId);
+        const att = Array.from(msg.attachments.values()).find((a) =>
+          (a.name || '').toLowerCase().endsWith('.json')
+        );
+        if (att?.url) {
+          const buf = await fetchBuffer(att.url, 15000);
+          const parsed = JSON.parse(buf.toString('utf8'));
+          if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+            return parsed;
+          }
+        }
+      } catch (err) {
+        console.error(`[pin] فشل استرجاع الدفعة ${batchId} من الروم المخفي:`, err.message);
+      }
+    }
+  }
+  return null;
+}
+
+function buildReviewBatchComponents({
+  batchIndex,
+  totalBatches,
+  items,
+  filenames,
+  batchId,
+  vaultBatchMsgId = '',
+  statusLabel = null,
+  disabled = false,
+}) {
+  const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
+  const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
+  const container = new ContainerBuilder().setAccentColor(accentInt);
+
+  const uniqueTopics = Array.from(new Set(items.map((it) => it.topic).filter(Boolean))).slice(0, 6);
+  const headerText =
+    `## اقتراحات برق — دفعة ${batchIndex}/${totalBatches} (${items.length} بروفايلات)\n` +
+    (uniqueTopics.length > 0 ? `المجالات: ${uniqueTopics.join(' · ')}` : '');
+
+  container.addTextDisplayComponents(new TextDisplayBuilder().setContent(headerText));
+
+  const gallery = new MediaGalleryBuilder();
+  for (let i = 0; i < filenames.length; i++) {
+    gallery.addItems(
+      new MediaGalleryItemBuilder().setURL(`attachment://${filenames[i]}`)
+    );
+  }
+  container.addMediaGalleryComponents(gallery);
+
+  container.addSeparatorComponents(
+    new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Large)
+  );
+
+  const cid = vaultBatchMsgId ? `pin_ok:${batchId}|${vaultBatchMsgId}` : `pin_ok:${batchId}`;
+  const approveButton = new ButtonBuilder()
+    .setCustomId(cid)
+    .setLabel(statusLabel || `✅ موافقة ونشر الـ ${items.length} في الروم الأصلي`)
+    .setStyle(disabled ? ButtonStyle.Secondary : ButtonStyle.Success)
+    .setDisabled(disabled);
+
+  container.addActionRowComponents(new ActionRowBuilder().addComponents(approveButton));
+  return [container];
+}
+
+async function sendReviewBatchToApprovalChannel(approvalCh, batchIndex, totalBatches, pairs) {
+  const batchId = crypto.randomBytes(5).toString('hex');
+  const cleanItems = pairs.map((p) => ({
+    topic: p.topic,
+    bannerUrl: p.bannerUrl,
+    bannerExt: p.bannerExt,
+    avatarUrl: p.avatarUrl,
+    avatarExt: p.avatarExt,
+  }));
+
+  const batchRecord = {
+    batchId,
+    createdAt: Date.now(),
+    published: false,
+    items: cleanItems,
+  };
+
+  const vaultBatchMsgId = await savePendingPinBatchToVault(batchId, batchRecord);
+  batchRecord.vaultBatchMsgId = vaultBatchMsgId;
+  savePinBatchRecord(batchId, batchRecord);
+
+  const filenames = pairs.map((_, idx) => `barq-p${idx + 1}.jpg`);
+  const files = pairs.map(
+    (p, idx) => new AttachmentBuilder(p.previewJpeg, { name: filenames[idx] })
+  );
+
+  await approvalCh.send({
+    flags: MessageFlags.IsComponentsV2,
+    components: buildReviewBatchComponents({
+      batchIndex,
+      totalBatches,
+      items: cleanItems,
+      filenames,
+      batchId,
+      vaultBatchMsgId,
+    }),
+    files,
+    allowedMentions: { parse: [] },
+  });
+
+  // تسجيل الروابط كمستخدمة فور إرسال الدفعة للمراجعة حتى لا تتكرر
+  const usedUrls = [];
+  for (const it of cleanItems) {
+    usedUrls.push(it.bannerUrl, it.avatarUrl);
+  }
+  markPinHashesUsed(usedUrls);
+
+  console.log(
+    `[pin] تم إرسال دفعة ${batchIndex}/${totalBatches} (${cleanItems.length} بروفايلات | id=${batchId}) إلى روم الموافقة ${approvalCh.id}`
+  );
+  return batchId;
+}
+
+async function runPinterestBatchGeneration({
+  totalProfiles = 10,
+  batchSize = 10,
+  customTopic = '',
+  sourceLabel = 'manual',
+} = {}) {
+  if (pinGenState.running) {
+    return { alreadyRunning: true, sentBatches: 0, sentProfiles: 0 };
+  }
+
+  const pinCfg = getPinterestSettings();
+  const approvalCh = await client.channels.fetch(pinCfg.approvalChannelId).catch(() => null);
+  if (!approvalCh || !approvalCh.isTextBased?.()) {
+    console.error(`[pin] تعذر الوصول إلى روم الموافقة (${pinCfg.approvalChannelId}).`);
+    return { ok: false, error: 'approval_channel_unavailable', sentBatches: 0, sentProfiles: 0 };
+  }
+
+  pinGenState = { running: true, stopRequested: false };
+  const targetTotal = Math.max(1, Math.min(100, Number(totalProfiles) || 10));
+  const perBatch = Math.max(1, Math.min(10, Number(batchSize) || 10));
+  const totalBatches = Math.ceil(targetTotal / perBatch);
+  let sentBatches = 0;
+  let sentProfiles = 0;
+
+  try {
+    console.log(
+      `[pin] بدء تجهيز ${targetTotal} بروفايل (${totalBatches} دفعات × ${perBatch}) [${sourceLabel}]...`
+    );
+
+    const usedHashes = readPinUsedSet();
+    const userBoards = shuffleInPlace([...(pinCfg.boards || [])]);
+    const topicQueue = customTopic
+      ? [
+          {
+            label: customTopic,
+            bannerQ: `${customTopic} aesthetic banner header wallpaper`,
+            avatarQ: `${customTopic} aesthetic pfp icon avatar`,
+          },
+          {
+            label: customTopic,
+            bannerQ: `${customTopic} dark aesthetic wide wallpaper`,
+            avatarQ: `${customTopic} character icon pfp`,
+          },
+        ]
+      : shuffleInPlace([...PIN_CURATED_TOPICS]);
+
+    let topicIdx = 0;
+    let boardIdx = 0;
+    let bufferPairs = [];
+    let guardAttempts = 0;
+    const maxAttempts = Math.max(40, totalBatches * 14);
+
+    while (
+      sentProfiles < targetTotal &&
+      !pinGenState.stopRequested &&
+      guardAttempts < maxAttempts
+    ) {
+      guardAttempts += 1;
+      const neededNow = Math.min(perBatch - bufferPairs.length, targetTotal - sentProfiles - bufferPairs.length);
+
+      let freshPairs = [];
+      // ندمج بين بوردات بنترست المضافة والبحث التلقائي في المجالات والمسلسلات
+      const useBoardThisStep =
+        !customTopic && userBoards.length > 0 && boardIdx < userBoards.length && guardAttempts % 3 === 1;
+
+      if (useBoardThisStep) {
+        const bUrl = userBoards[boardIdx++];
+        freshPairs = await collectPairsFromBoard(bUrl, Math.min(4, neededNow), usedHashes);
+      } else {
+        const topic = topicQueue[topicIdx % topicQueue.length];
+        topicIdx += 1;
+        const perTopicCap = customTopic ? neededNow : Math.min(3, neededNow);
+        freshPairs = await collectPairsFromTopic(topic, perTopicCap, usedHashes);
+      }
+
+      if (freshPairs.length > 0) {
+        bufferPairs.push(...freshPairs);
+      }
+
+      while (bufferPairs.length >= perBatch && sentProfiles < targetTotal) {
+        const slice = bufferPairs.splice(0, perBatch);
+        sentBatches += 1;
+        await sendReviewBatchToApprovalChannel(approvalCh, sentBatches, totalBatches, slice);
+        sentProfiles += slice.length;
+        // فاصل هادئ بين الدفعات لحماية الذاكرة و Rate Limit
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+
+      // تهدئة خفيفة بين طلبات البحث
+      await new Promise((r) => setTimeout(r, 900));
+    }
+
+    // لو تبقّى أقل من 10 في آخر دفعة وما زلنا بحاجة لإرسالها
+    if (bufferPairs.length > 0 && !pinGenState.stopRequested) {
+      sentBatches += 1;
+      await sendReviewBatchToApprovalChannel(approvalCh, sentBatches, totalBatches, bufferPairs);
+      sentProfiles += bufferPairs.length;
+      bufferPairs = [];
+    }
+
+    console.log(
+      `[pin] انتهت الجولة [${sourceLabel}]: تم إرسال ${sentBatches} دفعات (${sentProfiles} بروفايل) إلى روم الموافقة.`
+    );
+    return { ok: true, sentBatches, sentProfiles, stopped: pinGenState.stopRequested };
+  } catch (err) {
+    console.error('[pin] خطأ أثناء تجهيز دفعات بنترست:', err);
+    return { ok: false, error: err.message, sentBatches, sentProfiles };
+  } finally {
+    pinGenState.running = false;
+    pinGenState.stopRequested = false;
+  }
+}
+
+function getCurrentSaudiHalfDaySlot() {
+  // توقيت السعودية (UTC+3): فترتين يومياً — صباحاً (00:00-11:59) ومساءً (12:00-23:59)
+  const ksaNow = new Date(Date.now() + 3 * 60 * 60 * 1000);
+  const y = ksaNow.getUTCFullYear();
+  const m = String(ksaNow.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(ksaNow.getUTCDate()).padStart(2, '0');
+  const half = ksaNow.getUTCHours() >= 12 ? 'PM' : 'AM';
+  return `${y}-${m}-${d}-${half}`;
+}
+
+let pinSchedulerTimer = null;
+function startPinterestScheduler() {
+  if (pinSchedulerTimer) clearInterval(pinSchedulerTimer);
+  const cfg = getPinterestSettings();
+  if (!cfg.lastSlotKey) {
+    // في أول تشغيل نسجّل الفترة الحالية حتى يبدأ النشر التلقائي في الموعد التالي (12 ظهراً / 12 منتصف الليل بتوقيت السعودية) ويمكن التجربة فوراً بـ !pin
+    savePinterestSettings({ lastSlotKey: getCurrentSaudiHalfDaySlot() });
+  }
+  console.log(
+    `[pin] نظام بنترست جاهز — روم الموافقة: ${cfg.approvalChannelId} | الجدولة التلقائية: ${
+      cfg.enabled ? 'مفعّلة (مرتين يومياً × 100 بروفايل مقسّمة 10/10)' : 'متوقفة'
+    }`
+  );
+
+  pinSchedulerTimer = setInterval(async () => {
+    try {
+      const liveCfg = getPinterestSettings();
+      if (!liveCfg.enabled) return;
+      if (pinGenState.running) return;
+      const slot = getCurrentSaudiHalfDaySlot();
+      if (slot === liveCfg.lastSlotKey) return;
+
+      savePinterestSettings({ lastSlotKey: slot });
+      await runPinterestBatchGeneration({
+        totalProfiles: liveCfg.profilesPerRun || 100,
+        batchSize: liveCfg.batchSize || 10,
+        sourceLabel: `auto-${slot}`,
+      });
+    } catch (err) {
+      console.error('[pin] خطأ في الجدولة التلقائية:', err.message);
+    }
+  }, 5 * 60 * 1000);
+}
+
 client.once('clientReady', async () => {
   console.log(`تم تشغيل ${config.botName} بنجاح: ${client.user.tag}`);
   cleanupTempFilesOnStartup();
@@ -2896,6 +3701,7 @@ client.once('clientReady', async () => {
     console.warn(`[vault] تنبيه: تعذر الوصول إلى الروم المخفي (${VAULT_CHANNEL_ID}) — تأكد من صلاحيات البوت فيه.`);
   }
   startTelegramPoller();
+  startPinterestScheduler();
   try {
     await clearAllSlashCommands();
   } catch (err) {
@@ -3017,6 +3823,104 @@ client.on('messageCreate', async (message) => {
         zipBlastState.stopRequested = true;
         await message.react('🛑').catch(() => {});
       }
+      return;
+    }
+
+    // إيقاف تجهيز اقتراحات بنترست الجاري
+    if (text === '!pinstop') {
+      if (pinGenState.running) {
+        pinGenState.stopRequested = true;
+        await message.react('🛑').catch(() => {});
+      }
+      return;
+    }
+
+    // إضافة بورد بنترست عام للمصادر (!pinadd https://www.pinterest.com/user/board/)
+    if (text.startsWith('!pinadd ')) {
+      const arg = rawText.slice(8).trim();
+      const boardUrl = normalizePinterestBoardUrl(arg);
+      if (!boardUrl) {
+        await message.reply('أرسل رابط بورد بنترست صحيح مثل: `!pinadd https://www.pinterest.com/username/board/`').catch(() => {});
+        return;
+      }
+      const pinCfg = getPinterestSettings();
+      const boards = Array.from(new Set([...(pinCfg.boards || []), boardUrl]));
+      savePinterestSettings({ boards });
+      await message.reply(`تمت إضافة البورد بنجاح (إجمالي البوردات: ${boards.length}):\n${boardUrl}`).catch(() => {});
+      return;
+    }
+
+    // عرض قائمة بوردات بنترست وحالة الجدولة
+    if (text === '!pinlist') {
+      const pinCfg = getPinterestSettings();
+      const listTxt =
+        pinCfg.boards.length > 0
+          ? pinCfg.boards.map((b, i) => `${i + 1}. ${b}`).join('\n')
+          : 'لا توجد بوردات مضافة بعد (البوت يسحب تلقائياً من أكثر من 50 مجالاً ومسلسلاً).';
+      await message
+        .reply(
+          `روم الموافقة: <#${pinCfg.approvalChannelId}>\nالجدولة التلقائية (مرتين يومياً × 100 بروفايل مقسّمة 10/10): **${
+            pinCfg.enabled ? 'مفعّلة' : 'متوقفة'
+          }**\nالبوردات المضافة:\n${listTxt}`
+        )
+        .catch(() => {});
+      return;
+    }
+
+    // حذف بورد بنترست بالرقم (!pindel 1)
+    if (text.startsWith('!pindel ')) {
+      const idx = Number.parseInt(rawText.slice(8).trim(), 10) - 1;
+      const pinCfg = getPinterestSettings();
+      if (Number.isNaN(idx) || idx < 0 || idx >= pinCfg.boards.length) {
+        await message.reply('رقم البورد غير صحيح. استخدم `!pinlist` لمعرفة الأرقام.').catch(() => {});
+        return;
+      }
+      const removed = pinCfg.boards.splice(idx, 1)[0];
+      savePinterestSettings({ boards: pinCfg.boards });
+      await message.reply(`تم حذف البورد: ${removed}`).catch(() => {});
+      return;
+    }
+
+    // تشغيل أو إيقاف الجدولة التلقائية لبنترست (!pinauto on / !pinauto off)
+    if (text === '!pinauto on' || text === '!pinauto off') {
+      const nextEnabled = text.endsWith('on');
+      savePinterestSettings({ enabled: nextEnabled });
+      await message
+        .reply(
+          nextEnabled
+            ? 'تم تفعيل الجدولة التلقائية: مرتين يومياً (12 ظهراً و12 منتصف الليل بتوقيت السعودية) × 100 بروفايل مقسّمة 10/10.'
+            : 'تم إيقاف الجدولة التلقائية لاقتراحات بنترست.'
+        )
+        .catch(() => {});
+      return;
+    }
+
+    // توليد اقتراحات بنترست وإرسالها لروم الموافقة (!pin أو !pin 100 أو !pin breaking bad)
+    if (text === '!pin' || text.startsWith('!pin ')) {
+      if (pinGenState.running) {
+        await message.react('⏳').catch(() => {});
+        return;
+      }
+      const arg = rawText.slice(4).trim();
+      let count = 10;
+      let customTopic = '';
+      if (arg) {
+        if (/^\d+$/.test(arg)) {
+          count = Math.max(10, Math.min(100, Number.parseInt(arg, 10)));
+        } else {
+          customTopic = arg;
+          count = 10;
+        }
+      }
+      await message.react('⚡').catch(() => {});
+      runPinterestBatchGeneration({
+        totalProfiles: count,
+        batchSize: 10,
+        customTopic,
+        sourceLabel: customTopic ? `topic:${customTopic}` : `cmd:${count}`,
+      }).then((res) => {
+        message.react(res?.sentProfiles > 0 ? '✅' : '⚠️').catch(() => {});
+      });
       return;
     }
 
@@ -3316,6 +4220,165 @@ client.on('interactionCreate', async (interaction) => {
         content: 'تم إيقاف وحذف جميع أوامر السلاش من هذا البوت.',
         flags: MessageFlags.Ephemeral,
       });
+    }
+
+    // زر الموافقة الوحيد تحت كل 10 بروفايلات في روم المراجعة (1587974113501118534)
+    if (interaction.isButton() && interaction.customId.startsWith('pin_ok:')) {
+      const member =
+        interaction.member ||
+        (interaction.guild
+          ? await interaction.guild.members.fetch(interaction.user.id).catch(() => null)
+          : null);
+      if (!isAuthorizedBotUser(interaction.guild, member, interaction.user.id)) {
+        return interaction.reply({
+          content: 'هذا الزر مخصص لصاحب السيرفر أو رتبة الإدارة فقط.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      const payload = interaction.customId.slice('pin_ok:'.length);
+      const [batchId, vaultBatchMsgId = ''] = payload.split('|');
+
+      if (pinPublishActiveBatches.has(batchId)) {
+        await interaction.editReply({ content: 'جاري نشر هذه الدفعة بالفعل، انتظر لحظة.' });
+        return;
+      }
+
+      const batch = await loadPendingPinBatch(batchId, vaultBatchMsgId);
+      if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) {
+        await interaction.editReply({ content: 'تعذر العثور على بيانات هذه الدفعة.' });
+        return;
+      }
+
+      if (batch.published) {
+        await interaction.editReply({ content: 'تم نشر هذه الدفعة مسبقاً في الروم الأصلي.' });
+        return;
+      }
+
+      const targetChannelId = getWatchChannelId(interaction.guildId) || config.watchChannelId || '1567001669471047750';
+      const targetChannel = await client.channels.fetch(targetChannelId).catch(() => null);
+      if (!targetChannel || !targetChannel.isTextBased?.()) {
+        await interaction.editReply({ content: `تعذر الوصول إلى الروم الأصلي (${targetChannelId}).` });
+        return;
+      }
+
+      pinPublishActiveBatches.add(batchId);
+      await interaction.editReply({
+        content: `تمت الموافقة — جاري نشر الـ ${batch.items.length} بروفايلات في <#${targetChannel.id}>...`,
+      });
+
+      // تحديث الزر فوراً لمنع الضغط المكرر أثناء النشر مع الحفاظ على صور المعرض العشر
+      const updateReviewButton = async (label, disabled = true) => {
+        try {
+          const mediaUrls = [];
+          const stack = (interaction.message.components || []).map((c) =>
+            typeof c.toJSON === 'function' ? c.toJSON() : c
+          );
+          while (stack.length > 0) {
+            const node = stack.shift();
+            if (!node || typeof node !== 'object') continue;
+            if (Array.isArray(node.items)) {
+              for (const it of node.items) {
+                const u = it?.media?.url;
+                if (typeof u === 'string' && u.startsWith('http')) mediaUrls.push(u);
+              }
+            }
+            if (Array.isArray(node.components)) {
+              for (const ch of node.components) stack.push(ch);
+            }
+          }
+          if (mediaUrls.length === 0) {
+            for (const a of interaction.message.attachments.values()) {
+              if (a?.url) mediaUrls.push(a.url);
+            }
+          }
+          if (mediaUrls.length === 0) return;
+
+          const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
+          const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
+          const container = new ContainerBuilder().setAccentColor(accentInt);
+          container.addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(
+              `## اقتراحات برق (${batch.items.length} بروفايلات) — ${label}`
+            )
+          );
+          const gallery = new MediaGalleryBuilder();
+          for (const u of mediaUrls) {
+            gallery.addItems(new MediaGalleryItemBuilder().setURL(u));
+          }
+          container.addMediaGalleryComponents(gallery);
+          container.addSeparatorComponents(
+            new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Large)
+          );
+          container.addActionRowComponents(
+            new ActionRowBuilder().addComponents(
+              new ButtonBuilder()
+                .setCustomId(interaction.customId)
+                .setLabel(label)
+                .setStyle(disabled ? ButtonStyle.Secondary : ButtonStyle.Success)
+                .setDisabled(disabled)
+            )
+          );
+          await interaction.message.edit({
+            flags: MessageFlags.IsComponentsV2,
+            components: [container],
+          });
+        } catch {
+          // لو تعذر تعديل رسالة المراجعة نكمل النشر بدون توقف
+        }
+      };
+
+      await updateReviewButton(`⏳ جاري نشر الـ ${batch.items.length} بروفايلات...`, true);
+
+      let publishedCount = 0;
+      let failedCount = 0;
+      try {
+        for (let i = 0; i < batch.items.length; i++) {
+          const item = batch.items[i];
+          try {
+            const bannerExt = item.bannerExt || 'jpg';
+            const avatarExt = item.avatarExt || 'jpg';
+            const job = await buildEmbedJob({
+              bannerAtt: {
+                name: `banner.${bannerExt}`,
+                url: item.bannerUrl,
+                proxyURL: item.bannerUrl,
+                contentType: bannerExt === 'png' ? 'image/png' : 'image/jpeg',
+              },
+              avatarAtt: {
+                name: `avatar.${avatarExt}`,
+                url: item.avatarUrl,
+                proxyURL: item.avatarUrl,
+                contentType: avatarExt === 'png' ? 'image/png' : 'image/jpeg',
+              },
+              executorId: interaction.user.id,
+            });
+            await targetChannel.send(job.payload);
+            publishedCount += 1;
+          } catch (itemErr) {
+            failedCount += 1;
+            console.error(`[pin] تعذر نشر العنصر ${i + 1} من الدفعة ${batchId}:`, itemErr.message);
+          }
+          await new Promise((r) => setTimeout(r, 1800));
+        }
+
+        batch.published = true;
+        batch.publishedAt = Date.now();
+        savePinBatchRecord(batchId, batch);
+
+        const doneLabel = `✅ تم النشر في الروم الأصلي (${publishedCount}/${batch.items.length})`;
+        await updateReviewButton(doneLabel, true);
+        await interaction
+          .editReply({
+            content: `${doneLabel}${failedCount > 0 ? ` (فشل ${failedCount})` : ''}.`,
+          })
+          .catch(() => {});
+      } finally {
+        pinPublishActiveBatches.delete(batchId);
+      }
+      return;
     }
 
     if (

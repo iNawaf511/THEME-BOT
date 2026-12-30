@@ -11,6 +11,14 @@
     "pollIntervalSeconds": 180,
     "enabled": true
   },
+  "pinterest": {
+    "approvalChannelId": "1587974113501118534",
+    "runsPerDay": 2,
+    "profilesPerRun": 100,
+    "batchSize": 10,
+    "enabled": true,
+    "boards": []
+  },
   "embed": {
     "title": "",
     "footer": "",
