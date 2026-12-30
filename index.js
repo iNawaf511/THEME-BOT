@@ -23,6 +23,8 @@ import {
   SeparatorBuilder,
   SeparatorSpacingSize,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
   TextDisplayBuilder,
 } from 'discord.js';
 import pngjsPkg from 'pngjs';
@@ -2901,57 +2903,75 @@ async function repairOldEmbedsInChannel(channel, { silent = false } = {}) {
 // ============================================================================
 
 const PIN_CURATED_TOPICS = [
-  { label: 'Breaking Bad', bannerQ: 'breaking bad aesthetic banner header', avatarQ: 'breaking bad walter white pfp icon' },
-  { label: 'Peaky Blinders', bannerQ: 'peaky blinders aesthetic banner header', avatarQ: 'thomas shelby peaky blinders pfp icon' },
-  { label: 'Game of Thrones', bannerQ: 'game of thrones dark aesthetic banner', avatarQ: 'game of thrones jon snow daenerys pfp' },
-  { label: 'Vikings', bannerQ: 'vikings ragnar aesthetic banner header', avatarQ: 'ragnar lothbrok vikings pfp icon' },
-  { label: 'The Sopranos', bannerQ: 'the sopranos aesthetic vintage header', avatarQ: 'tony soprano aesthetic pfp icon' },
-  { label: 'Better Call Saul', bannerQ: 'better call saul cinematography banner', avatarQ: 'saul goodman aesthetic pfp icon' },
-  { label: 'Prison Break', bannerQ: 'prison break aesthetic banner header', avatarQ: 'michael scofield prison break pfp' },
-  { label: 'Money Heist', bannerQ: 'la casa de papel money heist aesthetic banner', avatarQ: 'money heist berlin professor pfp' },
-  { label: 'Stranger Things', bannerQ: 'stranger things neon dark aesthetic banner', avatarQ: 'stranger things aesthetic pfp icon' },
-  { label: 'Dexter', bannerQ: 'dexter morgan dark aesthetic banner', avatarQ: 'dexter morgan aesthetic pfp icon' },
-  { label: 'The Walking Dead', bannerQ: 'the walking dead dark aesthetic banner', avatarQ: 'rick grimes daryl dixon pfp icon' },
-  { label: 'Succession', bannerQ: 'succession hbo luxury aesthetic banner', avatarQ: 'kendall roy succession aesthetic pfp' },
-  { label: 'Dark Netflix', bannerQ: 'dark netflix moody aesthetic banner', avatarQ: 'dark netflix aesthetic pfp icon' },
-  { label: 'Arcane', bannerQ: 'arcane jinx vi aesthetic banner header', avatarQ: 'arcane jinx vi ekko pfp icon' },
-  { label: 'The Batman', bannerQ: 'the batman 2022 dark aesthetic banner', avatarQ: 'robert pattinson batman dark pfp' },
-  { label: 'Joker', bannerQ: 'joker cinematic dark aesthetic banner', avatarQ: 'joker aesthetic pfp icon' },
-  { label: 'Interstellar', bannerQ: 'interstellar space aesthetic banner header', avatarQ: 'interstellar aesthetic dark pfp' },
-  { label: 'Fight Club', bannerQ: 'fight club aesthetic banner header', avatarQ: 'tyler durden fight club pfp icon' },
-  { label: 'John Wick', bannerQ: 'john wick neon dark aesthetic banner', avatarQ: 'john wick keanu reeves pfp icon' },
-  { label: 'The Godfather', bannerQ: 'the godfather classic aesthetic banner', avatarQ: 'al pacino michael corleone pfp' },
-  { label: 'Scarface', bannerQ: 'scarface tony montana aesthetic banner', avatarQ: 'tony montana scarface pfp icon' },
-  { label: 'Spider-Man', bannerQ: 'spiderman dark aesthetic banner header', avatarQ: 'spiderman miles morales pfp icon' },
-  { label: 'Dune', bannerQ: 'dune desert cinematic aesthetic banner', avatarQ: 'paul atreides dune aesthetic pfp' },
-  { label: 'Blade Runner 2049', bannerQ: 'blade runner 2049 neon aesthetic banner', avatarQ: 'blade runner 2049 ryan gosling pfp' },
-  { label: 'Attack on Titan', bannerQ: 'attack on titan dark aesthetic banner', avatarQ: 'eren yeager levi ackerman pfp icon' },
-  { label: 'Jujutsu Kaisen', bannerQ: 'jujutsu kaisen gojo sukuna banner header', avatarQ: 'gojo satoru toji sukuna pfp icon' },
-  { label: 'Berserk', bannerQ: 'berserk guts dark manga aesthetic banner', avatarQ: 'guts berserk dark manga pfp icon' },
-  { label: 'Death Note', bannerQ: 'death note dark aesthetic banner header', avatarQ: 'light yagami l lawliet pfp icon' },
-  { label: 'Demon Slayer', bannerQ: 'demon slayer aesthetic banner header', avatarQ: 'demon slayer dark aesthetic pfp' },
-  { label: 'One Piece', bannerQ: 'one piece zoro luffy aesthetic banner', avatarQ: 'roronoa zoro luffy aesthetic pfp' },
-  { label: 'Naruto', bannerQ: 'itachi sasuke uchiha dark banner header', avatarQ: 'itachi uchiha sasuke dark pfp icon' },
-  { label: 'Chainsaw Man', bannerQ: 'chainsaw man dark manga aesthetic banner', avatarQ: 'aki makima denji chainsaw man pfp' },
-  { label: 'Vinland Saga', bannerQ: 'vinland saga thorfinn aesthetic banner', avatarQ: 'thorfinn vinland saga pfp icon' },
-  { label: 'Tokyo Ghoul', bannerQ: 'tokyo ghoul kaneki dark aesthetic banner', avatarQ: 'kaneki ken tokyo ghoul dark pfp' },
-  { label: 'Bleach', bannerQ: 'bleach ichigo aizen dark aesthetic banner', avatarQ: 'aizen ichigo bleach dark pfp icon' },
-  { label: 'Hunter x Hunter', bannerQ: 'hunter x hunter killua chrollo banner', avatarQ: 'killua chrollo hisoka dark pfp' },
-  { label: 'Solo Leveling', bannerQ: 'solo leveling sung jin woo dark banner', avatarQ: 'sung jin woo solo leveling pfp' },
-  { label: 'Dark Luxury', bannerQ: 'dark luxury aesthetic black gold banner', avatarQ: 'dark luxury aesthetic black pfp' },
-  { label: 'Black Minimal', bannerQ: 'black minimalist aesthetic header banner', avatarQ: 'black minimalist aesthetic pfp icon' },
-  { label: 'Cyberpunk Neon', bannerQ: 'cyberpunk neon city night aesthetic banner', avatarQ: 'cyberpunk neon dark aesthetic pfp' },
-  { label: 'Night Rain', bannerQ: 'moody night rain aesthetic city banner', avatarQ: 'moody night rain dark aesthetic pfp' },
-  { label: 'Gothic Dark', bannerQ: 'gothic dark art aesthetic banner header', avatarQ: 'gothic dark aesthetic pfp icon' },
-  { label: 'Monochrome Noir', bannerQ: 'black and white noir aesthetic banner', avatarQ: 'black and white monochrome pfp icon' },
-  { label: 'Retro Vintage', bannerQ: 'retro 90s film vintage aesthetic banner', avatarQ: 'retro 90s vintage aesthetic pfp' },
-  { label: 'Supercars Night', bannerQ: 'black supercar night aesthetic banner', avatarQ: 'black luxury car night aesthetic pfp' },
-  { label: 'JDM Tokyo', bannerQ: 'jdm car tokyo night aesthetic banner', avatarQ: 'jdm car drift night aesthetic pfp' },
-  { label: 'Football', bannerQ: 'football stadium night aesthetic banner', avatarQ: 'cristiano ronaldo messi aesthetic pfp' },
-  { label: 'Elden Ring', bannerQ: 'elden ring dark fantasy aesthetic banner', avatarQ: 'elden ring knight dark fantasy pfp' },
-  { label: 'Red Dead 2', bannerQ: 'red dead redemption 2 aesthetic banner', avatarQ: 'arthur morgan red dead pfp icon' },
-  { label: 'Desert Night', bannerQ: 'arabian desert night stars aesthetic banner', avatarQ: 'desert moon night dark aesthetic pfp' },
+  // مسلسلات وأفلام واقعية (شخصيات رجالية وتصوير سينمائي حقيقي فقط)
+  { label: 'Breaking Bad', bannerQ: 'breaking bad walter white photography banner header', avatarQ: 'walter white heisenberg real photo pfp' },
+  { label: 'Peaky Blinders', bannerQ: 'peaky blinders thomas shelby real photography banner', avatarQ: 'thomas shelby cillian murphy real photo pfp' },
+  { label: 'Vikings', bannerQ: 'vikings ragnar lothbrok real photo cinematic banner', avatarQ: 'ragnar lothbrok travis fimmel real photo pfp' },
+  { label: 'The Sopranos', bannerQ: 'the sopranos tony soprano cinematic photography banner', avatarQ: 'tony soprano james gandolfini real photo pfp' },
+  { label: 'Better Call Saul', bannerQ: 'better call saul cinematography desert real photo banner', avatarQ: 'saul goodman bob odenkirk real photo pfp' },
+  { label: 'Prison Break', bannerQ: 'prison break michael scofield real photo banner', avatarQ: 'michael scofield wentworth miller real photo pfp' },
+  { label: 'Game of Thrones', bannerQ: 'jon snow game of thrones cinematic photography banner', avatarQ: 'jon snow kit harington real photo pfp' },
+  { label: 'Money Heist', bannerQ: 'money heist professor berlin real photo banner', avatarQ: 'professor berlin la casa de papel real photo pfp' },
+  { label: 'Dexter', bannerQ: 'dexter morgan dark miami cinematography banner', avatarQ: 'dexter morgan michael c hall real photo pfp' },
+  { label: 'The Walking Dead', bannerQ: 'rick grimes daryl dixon real photo banner', avatarQ: 'rick grimes walking dead real photo pfp' },
+  { label: 'Succession', bannerQ: 'succession hbo luxury manhattan dark photography banner', avatarQ: 'kendall roy succession suit real photo pfp' },
+  { label: 'The Batman', bannerQ: 'the batman 2022 robert pattinson cinematography banner', avatarQ: 'robert pattinson batman 2022 real photo pfp' },
+  { label: 'Interstellar', bannerQ: 'interstellar movie space cinematography photography banner', avatarQ: 'interstellar astronaut cooper real photo pfp' },
+  { label: 'Fight Club', bannerQ: 'fight club tyler durden brad pitt photography banner', avatarQ: 'tyler durden brad pitt real photo pfp' },
+  { label: 'John Wick', bannerQ: 'john wick keanu reeves neon dark photography banner', avatarQ: 'john wick keanu reeves suit real photo pfp' },
+  { label: 'The Godfather', bannerQ: 'the godfather al pacino classic cinematography banner', avatarQ: 'michael corleone al pacino real photo pfp' },
+  { label: 'Scarface', bannerQ: 'scarface tony montana al pacino photography banner', avatarQ: 'tony montana scarface real photo pfp' },
+  { label: 'Dune', bannerQ: 'dune desert movie cinematography photography banner', avatarQ: 'paul atreides timothee chalamet dune photo pfp' },
+  { label: 'Blade Runner 2049', bannerQ: 'blade runner 2049 ryan gosling cinematography banner', avatarQ: 'ryan gosling blade runner 2049 real photo pfp' },
+  { label: 'Oppenheimer', bannerQ: 'oppenheimer cillian murphy monochrome photography banner', avatarQ: 'cillian murphy oppenheimer real photo pfp' },
+  { label: 'Drive', bannerQ: 'drive movie 2011 ryan gosling night car photography banner', avatarQ: 'ryan gosling drive jacket real photo pfp' },
+  // سيارات فاخرة ورياضية وتصوير ليلي
+  { label: 'Black Supercars', bannerQ: 'black lamborghini porsche night photography banner', avatarQ: 'black supercar luxury car night photography pfp' },
+  { label: 'Mercedes AMG', bannerQ: 'black mercedes g wagon amg night photography banner', avatarQ: 'mercedes amg g class black night photo pfp' },
+  { label: 'BMW M Series', bannerQ: 'black bmw m4 m5 night street photography banner', avatarQ: 'black bmw m4 headlights night photo pfp' },
+  { label: 'Porsche 911', bannerQ: 'black porsche 911 gt3 night photography banner', avatarQ: 'porsche 911 black aesthetic photography pfp' },
+  { label: 'JDM Cars Night', bannerQ: 'nissan gtr r34 supra tokyo night photography banner', avatarQ: 'nissan gtr r34 night street photography pfp' },
+  { label: 'Classic Muscle Cars', bannerQ: 'black mustang dodge challenger night photography banner', avatarQ: 'classic black muscle car photography pfp' },
+  // رياضة وكرة قدم وملاكمة
+  { label: 'Cristiano Ronaldo', bannerQ: 'cristiano ronaldo stadium dark photography banner', avatarQ: 'cristiano ronaldo real madrid dark photo pfp' },
+  { label: 'Lionel Messi', bannerQ: 'lionel messi stadium night photography banner', avatarQ: 'lionel messi dark aesthetic real photo pfp' },
+  { label: 'Real Madrid', bannerQ: 'santiago bernabeu football stadium night photography banner', avatarQ: 'football player dark stadium photography pfp' },
+  { label: 'Boxing & UFC', bannerQ: 'boxing ring dark moody photography banner', avatarQ: 'muhammad ali mike tyson boxing real photo pfp' },
+  { label: 'Formula 1', bannerQ: 'formula 1 f1 car night race photography banner', avatarQ: 'formula 1 helmet race car dark photo pfp' },
+  // فخامة داكنة وساعات وموضة رجالية وتصوير واقعي
+  { label: 'Dark Luxury Watches', bannerQ: 'luxury black rolex watch dark photography banner', avatarQ: 'luxury black mechanical watch close up photo pfp' },
+  { label: 'Men Suits Noir', bannerQ: 'man in black tailored suit dark photography banner', avatarQ: 'gentleman black suit watch monochrome photo pfp' },
+  { label: 'Black Minimalist', bannerQ: 'black minimalist architecture dark photography banner', avatarQ: 'minimalist black shadow architecture photo pfp' },
+  { label: 'Night Rain City', bannerQ: 'moody night rain city streets neon photography banner', avatarQ: 'rainy night neon street reflection photo pfp' },
+  { label: 'Monochrome Noir', bannerQ: 'black and white street noir photography banner', avatarQ: 'black and white moody photography man shadow pfp' },
+  { label: 'Dark Coffee Night', bannerQ: 'black espresso coffee dark moody photography banner', avatarQ: 'dark coffee cup moody lighting photography pfp' },
+  // صحراء وخيل وصقور وطبيعة ليلية
+  { label: 'Arabian Desert', bannerQ: 'arabian desert dunes night stars photography banner', avatarQ: 'arabian desert moon night photography pfp' },
+  { label: 'Arabian Horses', bannerQ: 'black arabian horse desert cinematic photography banner', avatarQ: 'black stallion arabian horse dark photo pfp' },
+  { label: 'Falconry', bannerQ: 'arabian falcon hawk desert photography banner', avatarQ: 'falcon bird dark wildlife photography pfp' },
+  { label: 'Dark Mountains', bannerQ: 'misty dark mountain peaks night photography banner', avatarQ: 'dark foggy forest pine trees photography pfp' },
+  { label: 'Black Wolf & Lion', bannerQ: 'black panther lion dark wildlife photography banner', avatarQ: 'dark lion black wolf wildlife portrait photo pfp' },
+  { label: 'Space & Moon', bannerQ: 'deep space black moon galaxy real photography banner', avatarQ: 'blood moon night sky dark photography pfp' },
+  // لقطات GIF متحركة واقعية (سينما، سيارات، رياضة، ليل ومطر)
+  { label: 'Peaky Blinders GIF', bannerQ: 'thomas shelby peaky blinders gif banner', avatarQ: 'thomas shelby peaky blinders dark gif pfp' },
+  { label: 'Breaking Bad GIF', bannerQ: 'breaking bad walter white gif scene', avatarQ: 'walter white heisenberg gif pfp' },
+  { label: 'Dark Cars GIF', bannerQ: 'black supercar night drift gif', avatarQ: 'black luxury car headlights night gif' },
+  { label: 'Football GIF', bannerQ: 'cristiano ronaldo messi goal night gif', avatarQ: 'cristiano ronaldo real madrid gif pfp' },
+  { label: 'Night Rain GIF', bannerQ: 'moody night rain city lights gif', avatarQ: 'rainy night dark street neon gif' },
 ];
+
+// فلتر صارم: منع صور البنات، الأنمي والرسوميات، الديانات الأخرى، +18، والمثلية والإيمو والنسوية
+const PIN_BLOCKED_TERMS_RE =
+  /(?:\b(?:girl|girls|woman|women|female|lady|ladies|queen|princess|baddie|girly|makeup|lipstick|dress|bikini|lingerie|actress|bride|barbie|doll|feminis\w*|anime|manga|cartoon|chibi|waifu|otaku|fanart|fan\s*art|illustration|drawing|sketch|comic|vector|pixiv|deviantart|cosplay|3d\s*render|digital\s*art|pixel\s*art|painting|artstation|watercolor|cross|crucifix|jesus|christian\w*|church|cathedral|bible|nun|priest|buddh\w*|hindu\w*|shiva|krishna|ganesha|tarot|zodiac|horoscope|witch\w*|occult|pentagram|satan\w*|devil|demon|angel|halo|pagan|vampire|nsfw|xxx|porn|erotic|nude|naked|sexy|boudoir|kiss\w*|romance|couple|shirtless|seductive|onlyfans|playboy|lgbt\w*|pride|rainbow\s*flag|gay|lesbian|transgender|trans|queer|nonbinary|bisexual|drag|emo|goth\w*|punk|scene\s*kid|piercing)\b|18\+|بنات|بنت|أنثى|نسوية|انمي|أنمي|مانجا|كرتون|رسم|صليب|كنيسة|تاروت|مثلي|ايمو|إيمو)/i;
+
+const PIN_NEGATIVE_QUERY_SUFFIX =
+  '-anime -manga -cartoon -drawing -illustration -girl -woman -female -emo -goth -lgbt -pride -nsfw -cross -church';
+
+function isAllowedPinterestResult(item) {
+  const hay = `${item?.title || ''} ${item?.url || ''} ${item?.image || ''}`;
+  if (PIN_BLOCKED_TERMS_RE.test(hay)) return false;
+  return true;
+}
 
 const PIN_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -3108,11 +3128,15 @@ async function fetchDecodablePinterestImage(rawUrl) {
     try {
       const buf = await fetchBuffer(url, 12000);
       if (!buf || buf.length < 4096 || buf.length > 8_500_000) continue;
-      if (!isPngBuffer(buf) && !isJpegBuffer(buf)) continue;
+      const isPng = isPngBuffer(buf);
+      const isJpg = isJpegBuffer(buf);
+      const isGif = isGifBuffer(buf);
+      if (!isPng && !isJpg && !isGif) continue;
       const img = await decodeImageBuffer(buf, url, url);
       if (!img || !img.width || !img.height) continue;
-      const ext = isPngBuffer(buf) ? 'png' : 'jpg';
-      return { url, ext, img, avg: computeAvgColor(img) };
+      const ext = isGif ? 'gif' : isPng ? 'png' : 'jpg';
+      const animated = isGif ? isAnimatedGifBuffer(buf) : false;
+      return { url, ext, animated, img, avg: computeAvgColor(img) };
     } catch {
       // نجرب النسخة التالية (مثلاً 736x)
     }
@@ -3121,9 +3145,9 @@ async function fetchDecodablePinterestImage(rawUrl) {
 }
 
 async function fetchPinterestSearchViaDdg(query, layout = '') {
-  const fullQ = `site:pinterest.com ${query}`;
+  const fullQ = `site:pinterest.com ${query} ${PIN_NEGATIVE_QUERY_SUFFIX}`;
   const pageRes = await fetch(
-    `https://duckduckgo.com/?q=${encodeURIComponent(fullQ)}&iax=images&ia=images`,
+    `https://duckduckgo.com/?q=${encodeURIComponent(fullQ)}&iax=images&ia=images&kp=1`,
     {
       headers: { 'User-Agent': PIN_UA, 'Accept-Language': 'en-US,en;q=0.9' },
       signal: AbortSignal.timeout(10000),
@@ -3156,8 +3180,9 @@ async function fetchPinterestSearchViaDdg(query, layout = '') {
     .filter((item) => {
       const u = String(item?.image || '');
       if (!/^https?:\/\/i\.pinimg\.com\//i.test(u)) return false;
-      if (!/\.(?:jpg|jpeg|png)(?:\?|$)/i.test(u)) return false;
+      if (!/\.(?:jpg|jpeg|png|gif)(?:\?|$)/i.test(u)) return false;
       if (u.includes('facebook_share') || u.includes('/avatars/')) return false;
+      if (!isAllowedPinterestResult(item)) return false;
       return true;
     })
     .map((item) => ({
@@ -3177,7 +3202,7 @@ async function fetchPinterestBoardUrls(boardUrl) {
     const cleaned = String(txt || '').replace(/\\\//g, '/');
     const matches =
       cleaned.match(
-        /https?:\/\/i\.pinimg\.com\/(?:originals|736x|564x|474x|236x)\/[a-zA-Z0-9_/-]+\.(?:jpg|jpeg|png)/gi
+        /https?:\/\/i\.pinimg\.com\/(?:originals|736x|564x|474x|236x)\/[a-zA-Z0-9_/-]+\.(?:jpg|jpeg|png|gif)/gi
       ) || [];
     for (const u of matches) {
       if (u.includes('facebook_share') || u.includes('/avatars/')) continue;
@@ -3218,6 +3243,91 @@ function shuffleInPlace(arr) {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+const BITMAP_FONT_5X7 = {
+  '#': ['01010', '11111', '01010', '01010', '11111', '01010', '00000'],
+  '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
+  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
+  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
+  '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
+  '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
+  '6': ['01110', '10000', '11110', '10001', '10001', '10001', '01110'],
+  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+  '9': ['01110', '10001', '10001', '01111', '00001', '00010', '01100'],
+  G: ['01110', '10001', '10000', '10111', '10001', '10001', '01110'],
+  I: ['01110', '00100', '00100', '00100', '00100', '00100', '01110'],
+  F: ['11111', '10000', '11110', '10000', '10000', '10000', '10000'],
+  ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000'],
+};
+
+function stampReviewBadgeOnJpeg(jpegBuf, num, isGif = false) {
+  try {
+    const decoded = jpeg.decode(jpegBuf, { useTArray: true, formatAsRGBA: true });
+    const { width, height, data } = decoded;
+    const label = isGif ? `#${num} GIF` : `#${num}`;
+    const scale = 3;
+    const charW = 6 * scale;
+    const padX = 12;
+    const padY = 9;
+    const boxW = label.length * charW - scale + padX * 2;
+    const boxH = 7 * scale + padY * 2;
+    const startX = 14;
+    const startY = 14;
+
+    // رسم خلفية داكنة شبه شفافة مع حد خفيف في الزاوية اليسرى العلوية لصورة المراجعة فقط
+    for (let y = startY; y < Math.min(height, startY + boxH); y++) {
+      for (let x = startX; x < Math.min(width, startX + boxW); x++) {
+        const idx = (y * width + x) * 4;
+        const isBorder =
+          x === startX ||
+          x === startX + boxW - 1 ||
+          y === startY ||
+          y === startY + boxH - 1;
+        if (isBorder) {
+          data[idx] = 255;
+          data[idx + 1] = 255;
+          data[idx + 2] = 255;
+        } else {
+          data[idx] = Math.round(data[idx] * 0.18 + 15 * 0.82);
+          data[idx + 1] = Math.round(data[idx + 1] * 0.18 + 17 * 0.82);
+          data[idx + 2] = Math.round(data[idx + 2] * 0.18 + 23 * 0.82);
+        }
+        data[idx + 3] = 255;
+      }
+    }
+
+    // رسم الرقم والوسم بالأبيض الواضح
+    for (let ci = 0; ci < label.length; ci++) {
+      const glyph = BITMAP_FONT_5X7[label[ci]];
+      if (!glyph) continue;
+      const gx = startX + padX + ci * charW;
+      const gy = startY + padY;
+      for (let row = 0; row < 7; row++) {
+        for (let col = 0; col < 5; col++) {
+          if (glyph[row][col] !== '1') continue;
+          for (let sy = 0; sy < scale; sy++) {
+            for (let sx = 0; sx < scale; sx++) {
+              const px = gx + col * scale + sx;
+              const py = gy + row * scale + sy;
+              if (px >= width || py >= height) continue;
+              const idx = (py * width + px) * 4;
+              data[idx] = 255;
+              data[idx + 1] = 255;
+              data[idx + 2] = 255;
+              data[idx + 3] = 255;
+            }
+          }
+        }
+      }
+    }
+
+    return encodeJpegBuffer({ width, height, data }, 84);
+  } catch {
+    return jpegBuf;
+  }
 }
 
 async function renderCompactReviewJpeg(bannerImg, avatarImg) {
@@ -3322,6 +3432,7 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
       bannerExt: decBanner.ext,
       avatarUrl: chosenAvatar.url,
       avatarExt: chosenAvatar.ext,
+      hasGif: Boolean(decBanner.animated || chosenAvatar.animated),
       previewJpeg,
     });
 
@@ -3381,6 +3492,7 @@ async function collectPairsFromBoard(boardUrl, maxPairs, usedHashes) {
       bannerExt: bn.ext,
       avatarUrl: av.url,
       avatarExt: av.ext,
+      hasGif: Boolean(bn.animated || av.animated),
       previewJpeg,
     });
     await new Promise((r) => setImmediate(r));
@@ -3433,13 +3545,40 @@ async function loadPendingPinBatch(batchId, vaultBatchMsgId = '') {
   return null;
 }
 
+function extractMediaUrlsFromComponentsMessage(msg) {
+  const mediaUrls = [];
+  const stack = (msg?.components || []).map((c) =>
+    typeof c.toJSON === 'function' ? c.toJSON() : c
+  );
+  while (stack.length > 0) {
+    const node = stack.shift();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node.items)) {
+      for (const it of node.items) {
+        const u = it?.media?.url;
+        if (typeof u === 'string' && u.startsWith('http')) mediaUrls.push(u);
+      }
+    }
+    if (Array.isArray(node.components)) {
+      for (const ch of node.components) stack.push(ch);
+    }
+  }
+  if (mediaUrls.length === 0 && msg?.attachments) {
+    for (const a of msg.attachments.values()) {
+      if (a?.url) mediaUrls.push(a.url);
+    }
+  }
+  return mediaUrls;
+}
+
 function buildReviewBatchComponents({
   batchIndex,
   totalBatches,
   items,
-  filenames,
+  mediaUrls,
   batchId,
   vaultBatchMsgId = '',
+  excludedNums = [],
   statusLabel = null,
   disabled = false,
 }) {
@@ -3447,18 +3586,30 @@ function buildReviewBatchComponents({
   const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
   const container = new ContainerBuilder().setAccentColor(accentInt);
 
-  const uniqueTopics = Array.from(new Set(items.map((it) => it.topic).filter(Boolean))).slice(0, 6);
-  const headerText =
-    `## اقتراحات برق — دفعة ${batchIndex}/${totalBatches} (${items.length} بروفايلات)\n` +
-    (uniqueTopics.length > 0 ? `المجالات: ${uniqueTopics.join(' · ')}` : '');
+  const excludedSet = new Set(
+    (excludedNums || [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= items.length)
+  );
+  const excludedSorted = Array.from(excludedSet).sort((a, b) => a - b);
+  const keepCount = items.length - excludedSorted.length;
 
-  container.addTextDisplayComponents(new TextDisplayBuilder().setContent(headerText));
+  const uniqueTopics = Array.from(new Set(items.map((it) => it.topic).filter(Boolean))).slice(0, 6);
+  const batchTitle =
+    batchIndex && totalBatches
+      ? `## اقتراحات برق — دفعة ${batchIndex}/${totalBatches} (${items.length} بروفايلات)`
+      : `## اقتراحات برق (${items.length} بروفايلات)`;
+  const lines = [batchTitle];
+  if (uniqueTopics.length > 0) lines.push(`المجالات: ${uniqueTopics.join(' · ')}`);
+  if (excludedSorted.length > 0) {
+    lines.push(`🚫 المستبعد حالياً: ${excludedSorted.map((n) => `#${n}`).join(' ، ')} (سيُنشر ${keepCount} فقط)`);
+  }
+
+  container.addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
 
   const gallery = new MediaGalleryBuilder();
-  for (let i = 0; i < filenames.length; i++) {
-    gallery.addItems(
-      new MediaGalleryItemBuilder().setURL(`attachment://${filenames[i]}`)
-    );
+  for (let i = 0; i < mediaUrls.length; i++) {
+    gallery.addItems(new MediaGalleryItemBuilder().setURL(mediaUrls[i]));
   }
   container.addMediaGalleryComponents(gallery);
 
@@ -3466,12 +3617,47 @@ function buildReviewBatchComponents({
     new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Large)
   );
 
-  const cid = vaultBatchMsgId ? `pin_ok:${batchId}|${vaultBatchMsgId}` : `pin_ok:${batchId}`;
+  // قائمة استبعاد متعددة الأرقام (#1 .. #10) — يختار الأرقام غير المرغوبة وينشر الباقي بالزر الوحيد
+  if (!disabled && items.length > 0) {
+    const selectCid = vaultBatchMsgId ? `pin_ex:${batchId}|${vaultBatchMsgId}` : `pin_ex:${batchId}`;
+    const selectMenu = new StringSelectMenuBuilder()
+      .setCustomId(selectCid)
+      .setPlaceholder(
+        excludedSorted.length > 0
+          ? `🚫 مستبعد (${excludedSorted.map((n) => '#' + n).join(', ')}) — اضغط للتعديل`
+          : '🚫 استبعاد أرقام معيّنة (اختياري) قبل الموافقة'
+      )
+      .setMinValues(0)
+      .setMaxValues(items.length)
+      .addOptions(
+        items.map((it, idx) => {
+          const num = idx + 1;
+          const desc = `${it.topic || 'بروفايل'}${it.hasGif ? ' · GIF متحرك' : ''}`.slice(0, 95);
+          return new StringSelectMenuOptionBuilder()
+            .setLabel(`استبعاد رقم #${num}`)
+            .setDescription(desc)
+            .setValue(String(num))
+            .setDefault(excludedSet.has(num));
+        })
+      );
+    container.addActionRowComponents(new ActionRowBuilder().addComponents(selectMenu));
+  }
+
+  const excludedCsv = excludedSorted.join(',');
+  const approveCid = `pin_ok:${batchId}|${vaultBatchMsgId || ''}|${excludedCsv}`;
+  const defaultBtnLabel =
+    keepCount === 0
+      ? '🚫 تم استبعاد الكل (0 للنشر)'
+      : excludedSorted.length > 0
+        ? `✅ موافقة ونشر المتبقي (${keepCount} من ${items.length})`
+        : `✅ موافقة ونشر الـ ${items.length} في الروم الأصلي`;
+
+  const approveDisabled = disabled || keepCount === 0;
   const approveButton = new ButtonBuilder()
-    .setCustomId(cid)
-    .setLabel(statusLabel || `✅ موافقة ونشر الـ ${items.length} في الروم الأصلي`)
-    .setStyle(disabled ? ButtonStyle.Secondary : ButtonStyle.Success)
-    .setDisabled(disabled);
+    .setCustomId(approveCid)
+    .setLabel(statusLabel || defaultBtnLabel)
+    .setStyle(approveDisabled ? ButtonStyle.Secondary : ButtonStyle.Success)
+    .setDisabled(approveDisabled);
 
   container.addActionRowComponents(new ActionRowBuilder().addComponents(approveButton));
   return [container];
@@ -3485,12 +3671,16 @@ async function sendReviewBatchToApprovalChannel(approvalCh, batchIndex, totalBat
     bannerExt: p.bannerExt,
     avatarUrl: p.avatarUrl,
     avatarExt: p.avatarExt,
+    hasGif: Boolean(p.hasGif),
   }));
 
   const batchRecord = {
     batchId,
+    batchIndex,
+    totalBatches,
     createdAt: Date.now(),
     published: false,
+    excludedNums: [],
     items: cleanItems,
   };
 
@@ -3499,9 +3689,10 @@ async function sendReviewBatchToApprovalChannel(approvalCh, batchIndex, totalBat
   savePinBatchRecord(batchId, batchRecord);
 
   const filenames = pairs.map((_, idx) => `barq-p${idx + 1}.jpg`);
-  const files = pairs.map(
-    (p, idx) => new AttachmentBuilder(p.previewJpeg, { name: filenames[idx] })
-  );
+  const files = pairs.map((p, idx) => {
+    const numberedBuf = stampReviewBadgeOnJpeg(p.previewJpeg, idx + 1, Boolean(p.hasGif));
+    return new AttachmentBuilder(numberedBuf, { name: filenames[idx] });
+  });
 
   await approvalCh.send({
     flags: MessageFlags.IsComponentsV2,
@@ -3509,9 +3700,10 @@ async function sendReviewBatchToApprovalChannel(approvalCh, batchIndex, totalBat
       batchIndex,
       totalBatches,
       items: cleanItems,
-      filenames,
+      mediaUrls: filenames.map((f) => `attachment://${f}`),
       batchId,
       vaultBatchMsgId,
+      excludedNums: [],
     }),
     files,
     allowedMentions: { parse: [] },
@@ -4222,6 +4414,79 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
+    // قائمة استبعاد أرقام معيّنة من الدفعة قبل الموافقة (pin_ex:<batchId>|<vaultBatchMsgId>)
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('pin_ex:')) {
+      const member =
+        interaction.member ||
+        (interaction.guild
+          ? await interaction.guild.members.fetch(interaction.user.id).catch(() => null)
+          : null);
+      if (!isAuthorizedBotUser(interaction.guild, member, interaction.user.id)) {
+        return interaction.reply({
+          content: 'هذه القائمة مخصصة لصاحب السيرفر أو رتبة الإدارة فقط.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      const payload = interaction.customId.slice('pin_ex:'.length);
+      const [batchId, vaultBatchMsgId = ''] = payload.split('|');
+
+      if (pinPublishActiveBatches.has(batchId)) {
+        return interaction.reply({
+          content: 'جاري نشر هذه الدفعة بالفعل ولا يمكن تعديلها الآن.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      const batch = await loadPendingPinBatch(batchId, vaultBatchMsgId);
+      if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) {
+        return interaction.reply({
+          content: 'تعذر العثور على بيانات هذه الدفعة.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      if (batch.published) {
+        return interaction.reply({
+          content: 'تم نشر هذه الدفعة مسبقاً في الروم الأصلي.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      const excludedNums = (interaction.values || [])
+        .map((v) => Number.parseInt(v, 10))
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= batch.items.length)
+        .sort((a, b) => a - b);
+
+      batch.excludedNums = excludedNums;
+      savePinBatchRecord(batchId, batch);
+
+      const mediaUrls = extractMediaUrlsFromComponentsMessage(interaction.message);
+      if (mediaUrls.length === 0) {
+        return interaction.reply({
+          content:
+            excludedNums.length > 0
+              ? `تم تحديث المستبعد: ${excludedNums.map((n) => '#' + n).join(' ، ')}`
+              : 'تم إلغاء جميع الاستبعادات — سيتم نشر الكل عند الموافقة.',
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      await interaction.update({
+        flags: MessageFlags.IsComponentsV2,
+        components: buildReviewBatchComponents({
+          batchIndex: batch.batchIndex,
+          totalBatches: batch.totalBatches,
+          items: batch.items,
+          mediaUrls,
+          batchId,
+          vaultBatchMsgId: vaultBatchMsgId || batch.vaultBatchMsgId || '',
+          excludedNums,
+        }),
+      });
+      return;
+    }
+
     // زر الموافقة الوحيد تحت كل 10 بروفايلات في روم المراجعة (1587974113501118534)
     if (interaction.isButton() && interaction.customId.startsWith('pin_ok:')) {
       const member =
@@ -4239,7 +4504,7 @@ client.on('interactionCreate', async (interaction) => {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       const payload = interaction.customId.slice('pin_ok:'.length);
-      const [batchId, vaultBatchMsgId = ''] = payload.split('|');
+      const [batchId, vaultBatchMsgId = '', excludedCsv = ''] = payload.split('|');
 
       if (pinPublishActiveBatches.has(batchId)) {
         await interaction.editReply({ content: 'جاري نشر هذه الدفعة بالفعل، انتظر لحظة.' });
@@ -4257,7 +4522,28 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
-      const targetChannelId = getWatchChannelId(interaction.guildId) || config.watchChannelId || '1567001669471047750';
+      const excludedFromBtn = excludedCsv
+        ? excludedCsv
+            .split(',')
+            .map((s) => Number.parseInt(s.trim(), 10))
+            .filter((n) => Number.isInteger(n) && n >= 1 && n <= batch.items.length)
+        : [];
+      const excludedNums =
+        excludedFromBtn.length > 0
+          ? excludedFromBtn
+          : Array.isArray(batch.excludedNums)
+            ? batch.excludedNums
+            : [];
+      const excludedSet = new Set(excludedNums);
+
+      const itemsToPublish = batch.items.filter((_, idx) => !excludedSet.has(idx + 1));
+      if (itemsToPublish.length === 0) {
+        await interaction.editReply({ content: 'تم استبعاد جميع البروفايلات في هذه الدفعة — لا يوجد شيء للنشر.' });
+        return;
+      }
+
+      const targetChannelId =
+        getWatchChannelId(interaction.guildId) || config.watchChannelId || '1567001669471047750';
       const targetChannel = await client.channels.fetch(targetChannelId).catch(() => null);
       if (!targetChannel || !targetChannel.isTextBased?.()) {
         await interaction.editReply({ content: `تعذر الوصول إلى الروم الأصلي (${targetChannelId}).` });
@@ -4266,92 +4552,58 @@ client.on('interactionCreate', async (interaction) => {
 
       pinPublishActiveBatches.add(batchId);
       await interaction.editReply({
-        content: `تمت الموافقة — جاري نشر الـ ${batch.items.length} بروفايلات في <#${targetChannel.id}>...`,
+        content: `تمت الموافقة — جاري نشر ${itemsToPublish.length} بروفايلات في <#${targetChannel.id}>${
+          excludedSet.size > 0 ? ` (مع استبعاد ${excludedSet.size})` : ''
+        }...`,
       });
 
-      // تحديث الزر فوراً لمنع الضغط المكرر أثناء النشر مع الحفاظ على صور المعرض العشر
-      const updateReviewButton = async (label, disabled = true) => {
+      const updateReviewStatus = async (label, disabled = true) => {
         try {
-          const mediaUrls = [];
-          const stack = (interaction.message.components || []).map((c) =>
-            typeof c.toJSON === 'function' ? c.toJSON() : c
-          );
-          while (stack.length > 0) {
-            const node = stack.shift();
-            if (!node || typeof node !== 'object') continue;
-            if (Array.isArray(node.items)) {
-              for (const it of node.items) {
-                const u = it?.media?.url;
-                if (typeof u === 'string' && u.startsWith('http')) mediaUrls.push(u);
-              }
-            }
-            if (Array.isArray(node.components)) {
-              for (const ch of node.components) stack.push(ch);
-            }
-          }
-          if (mediaUrls.length === 0) {
-            for (const a of interaction.message.attachments.values()) {
-              if (a?.url) mediaUrls.push(a.url);
-            }
-          }
+          const mediaUrls = extractMediaUrlsFromComponentsMessage(interaction.message);
           if (mediaUrls.length === 0) return;
-
-          const hexColor = (config.embed.color || '#2B2D31').replace('#', '');
-          const accentInt = Number.parseInt(hexColor, 16) || 0x2b2d31;
-          const container = new ContainerBuilder().setAccentColor(accentInt);
-          container.addTextDisplayComponents(
-            new TextDisplayBuilder().setContent(
-              `## اقتراحات برق (${batch.items.length} بروفايلات) — ${label}`
-            )
-          );
-          const gallery = new MediaGalleryBuilder();
-          for (const u of mediaUrls) {
-            gallery.addItems(new MediaGalleryItemBuilder().setURL(u));
-          }
-          container.addMediaGalleryComponents(gallery);
-          container.addSeparatorComponents(
-            new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Large)
-          );
-          container.addActionRowComponents(
-            new ActionRowBuilder().addComponents(
-              new ButtonBuilder()
-                .setCustomId(interaction.customId)
-                .setLabel(label)
-                .setStyle(disabled ? ButtonStyle.Secondary : ButtonStyle.Success)
-                .setDisabled(disabled)
-            )
-          );
           await interaction.message.edit({
             flags: MessageFlags.IsComponentsV2,
-            components: [container],
+            components: buildReviewBatchComponents({
+              batchIndex: batch.batchIndex,
+              totalBatches: batch.totalBatches,
+              items: batch.items,
+              mediaUrls,
+              batchId,
+              vaultBatchMsgId: vaultBatchMsgId || batch.vaultBatchMsgId || '',
+              excludedNums,
+              statusLabel: label,
+              disabled,
+            }),
           });
         } catch {
           // لو تعذر تعديل رسالة المراجعة نكمل النشر بدون توقف
         }
       };
 
-      await updateReviewButton(`⏳ جاري نشر الـ ${batch.items.length} بروفايلات...`, true);
+      await updateReviewStatus(`⏳ جاري نشر ${itemsToPublish.length} بروفايلات...`, true);
 
       let publishedCount = 0;
       let failedCount = 0;
       try {
-        for (let i = 0; i < batch.items.length; i++) {
-          const item = batch.items[i];
+        for (let i = 0; i < itemsToPublish.length; i++) {
+          const item = itemsToPublish[i];
           try {
             const bannerExt = item.bannerExt || 'jpg';
             const avatarExt = item.avatarExt || 'jpg';
+            const mimeFor = (ext) =>
+              ext === 'gif' ? 'image/gif' : ext === 'png' ? 'image/png' : 'image/jpeg';
             const job = await buildEmbedJob({
               bannerAtt: {
                 name: `banner.${bannerExt}`,
                 url: item.bannerUrl,
                 proxyURL: item.bannerUrl,
-                contentType: bannerExt === 'png' ? 'image/png' : 'image/jpeg',
+                contentType: mimeFor(bannerExt),
               },
               avatarAtt: {
                 name: `avatar.${avatarExt}`,
                 url: item.avatarUrl,
                 proxyURL: item.avatarUrl,
-                contentType: avatarExt === 'png' ? 'image/png' : 'image/jpeg',
+                contentType: mimeFor(avatarExt),
               },
               executorId: interaction.user.id,
             });
@@ -4366,13 +4618,16 @@ client.on('interactionCreate', async (interaction) => {
 
         batch.published = true;
         batch.publishedAt = Date.now();
+        batch.excludedNums = excludedNums;
         savePinBatchRecord(batchId, batch);
 
-        const doneLabel = `✅ تم النشر في الروم الأصلي (${publishedCount}/${batch.items.length})`;
-        await updateReviewButton(doneLabel, true);
+        const doneLabel = `✅ تم النشر في الروم الأصلي (${publishedCount}/${itemsToPublish.length})`;
+        await updateReviewStatus(doneLabel, true);
         await interaction
           .editReply({
-            content: `${doneLabel}${failedCount > 0 ? ` (فشل ${failedCount})` : ''}.`,
+            content: `${doneLabel}${excludedSet.size > 0 ? ` · تم استبعاد ${excludedSet.size}` : ''}${
+              failedCount > 0 ? ` · فشل ${failedCount}` : ''
+            }.`,
           })
           .catch(() => {});
       } finally {
