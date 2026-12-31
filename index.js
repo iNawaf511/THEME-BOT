@@ -17,6 +17,7 @@ import {
   MediaGalleryBuilder,
   MediaGalleryItemBuilder,
   MessageFlags,
+  Options,
   PermissionFlagsBits,
   REST,
   Routes,
@@ -439,8 +440,8 @@ async function decodeImageBuffer(buffer, proxyUrl = null, rawUrl = null) {
     const decoded = jpeg.decode(buffer, {
       useTArray: true,
       formatAsRGBA: true,
-      maxMemoryUsageInMB: 96,
-      maxResolutionInMP: 25,
+      maxMemoryUsageInMB: 48,
+      maxResolutionInMP: 16,
     });
     return { width: decoded.width, height: decoded.height, data: new Uint8Array(decoded.data) };
   }
@@ -1335,8 +1336,8 @@ async function buildEmbedJob({ bannerAtt, avatarAtt, executorId }) {
       gif.writeFrame(index, outW, outH, { palette, delay: frame.delayMs, repeat: 0 });
       elapsed += frame.delayMs;
 
-      if (fi % 4 === 3) {
-        await new Promise((r) => setImmediate(r));
+      if (fi % 2 === 1) {
+        await new Promise((r) => setTimeout(r, 15));
       }
     }
 
@@ -1392,6 +1393,18 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
   ],
+  makeCache: Options.cacheWithLimits({
+    MessageManager: 40,
+    GuildMemberManager: 50,
+    UserManager: 50,
+    ThreadManager: 10,
+    GuildEmojiManager: 15,
+    PresenceManager: 0,
+    ReactionManager: 0,
+    ReactionUserManager: 0,
+    VoiceStateManager: 0,
+    StageInstanceManager: 0,
+  }),
 });
 
 function buildAllCommandsJson() {
@@ -1943,6 +1956,11 @@ async function runChannelBatchSync(channel, maxEmbeds = null) {
     for (let idx = 0; idx < total; idx++) {
       if (activeSyncState.stopRequested) {
         console.log(`[sync] تم إيقاف التصفية يدوياً عند ${created}/${total}.`);
+        break;
+      }
+      const memSync = await yieldForPriorityWork('sync');
+      if (memSync.highMemory) {
+        console.warn(`[sync] توقف مؤقت آمن لحماية الذاكرة عند ${created}/${total}.`);
         break;
       }
 
@@ -3122,23 +3140,93 @@ function colorDistance(c1, c2) {
   return Math.sqrt(dr * dr + dg * dg + db * db);
 }
 
-async function fetchDecodablePinterestImage(rawUrl) {
-  const candidates = buildPinUrlCandidates(rawUrl);
+// أولوية قصوى لأزرار المعاينة والتحميل + حارس ذاكرة يمنع تجاوز حد 384MB في EuizHost
+let activeInteractiveCount = 0;
+
+function getProcessRssMb() {
+  return Math.round(process.memoryUsage().rss / (1024 * 1024));
+}
+
+async function yieldForPriorityWork(tag = 'bg') {
+  // إتاحة فورية للـ event loop لالتقاط أي ضغطة زر معاينة أو تحميل خلال أقل من 60ms
+  await new Promise((r) => setTimeout(r, 60));
+
+  // لو فيه مستخدم ضغط معاينة أو تحميل أو استبعاد الآن -> نوقف الشغل الثقيل مؤقتاً حتى يخلص الرد عليه فوراً
+  let waitedMs = 0;
+  while (activeInteractiveCount > 0 && waitedMs < 20000) {
+    await new Promise((r) => setTimeout(r, 150));
+    waitedMs += 150;
+  }
+
+  // حارس الذاكرة لباقة 384MB: تهدئة تلقائية لو ارتفعت الذاكرة لإعطاء الـ GC فرصة تنظيفها
+  let rssMb = getProcessRssMb();
+  if (rssMb >= 235) {
+    await new Promise((r) => setTimeout(r, 1200));
+    rssMb = getProcessRssMb();
+  }
+  if (rssMb >= 295) {
+    cachedScaledReviewTpl = null;
+    await new Promise((r) => setTimeout(r, 2200));
+    rssMb = getProcessRssMb();
+    if (rssMb >= 305) {
+      console.warn(`[mem] ضغط ذاكرة (${rssMb}MB) أثناء ${tag} — إيقاف مؤقت آمن لحماية البوت من حد 384MB.`);
+      return { highMemory: true, rssMb };
+    }
+  }
+  return { highMemory: false, rssMb };
+}
+
+function downscaleImageToFit(img, maxDim) {
+  if (!img || !img.width || !img.height) return img;
+  const largest = Math.max(img.width, img.height);
+  if (largest <= maxDim) return img;
+  const scale = maxDim / largest;
+  const outW = Math.max(1, Math.round(img.width * scale));
+  const outH = Math.max(1, Math.round(img.height * scale));
+  return resizeImageBilinear(img, outW, outH);
+}
+
+function buildPinPreviewUrlCandidates(rawUrl) {
+  const clean = String(rawUrl || '').split('?')[0];
+  if (!clean) return [];
+  // للـ GIF نحتاج originals حتى يبقى متحركاً، أما للصور الثابتة فنسخة 736x تستهلك ذاكرة أقل بـ 20 مرة وقت المعاينة
+  if (/\.gif$/i.test(clean)) {
+    return buildPinUrlCandidates(clean);
+  }
+  const list = [];
+  if (/\/(?:originals|236x|474x|564x)\//i.test(clean)) {
+    list.push(clean.replace(/\/(?:originals|236x|474x|564x)\//i, '/736x/'));
+    list.push(clean);
+  } else {
+    list.push(clean);
+  }
+  return Array.from(new Set(list));
+}
+
+async function fetchDecodablePinterestImage(rawUrl, maxDim = 420) {
+  const candidates = buildPinPreviewUrlCandidates(rawUrl);
   for (const url of candidates) {
     try {
+      const mem = await yieldForPriorityWork('pin-fetch');
+      if (mem.highMemory) return null;
       const buf = await fetchBuffer(url, 12000);
-      if (!buf || buf.length < 4096 || buf.length > 8_500_000) continue;
+      if (!buf || buf.length < 4096 || buf.length > 5_000_000) continue;
       const isPng = isPngBuffer(buf);
       const isJpg = isJpegBuffer(buf);
       const isGif = isGifBuffer(buf);
       if (!isPng && !isJpg && !isGif) continue;
-      const img = await decodeImageBuffer(buf, url, url);
-      if (!img || !img.width || !img.height) continue;
+      const rawImg = await decodeImageBuffer(buf, url, url);
+      if (!rawImg || !rawImg.width || !rawImg.height) continue;
+      const origW = rawImg.width;
+      const origH = rawImg.height;
+      const avg = computeAvgColor(rawImg);
+      // تصغير فوري لنسخة المعاينة لتقليل الذاكرة من ~35MB للصورة إلى أقل من 0.3MB فقط
+      const img = downscaleImageToFit(rawImg, maxDim);
       const ext = isGif ? 'gif' : isPng ? 'png' : 'jpg';
       const animated = isGif ? isAnimatedGifBuffer(buf) : false;
-      return { url, ext, animated, img, avg: computeAvgColor(img) };
+      return { url, ext, animated, origW, origH, img, avg };
     } catch {
-      // نجرب النسخة التالية (مثلاً 736x)
+      // نجرب النسخة التالية
     }
   }
   return null;
@@ -3496,18 +3584,31 @@ function stampReviewBadgeOnJpeg(jpegBuf, num, isGif = false) {
   }
 }
 
+let cachedScaledReviewTpl = null;
 async function renderCompactReviewJpeg(bannerImg, avatarImg) {
-  const tplImg = await getTemplateImage();
   const outW = 624;
   const scale = outW / config.template.width;
   const outH = Math.round(config.template.height * scale);
-  const scaledTpl = resizeImageBilinear(tplImg, outW, outH);
-  const composited = compositeSingleFrame(outW, outH, scaledTpl, bannerImg, avatarImg, scale);
-  return encodeJpegBuffer(composited, 82);
+  if (!cachedScaledReviewTpl) {
+    const tplImg = await getTemplateImage();
+    cachedScaledReviewTpl = resizeImageBilinear(tplImg, outW, outH);
+  }
+  const composited = compositeSingleFrame(
+    outW,
+    outH,
+    cachedScaledReviewTpl,
+    bannerImg,
+    avatarImg,
+    scale
+  );
+  return encodeJpegBuffer(composited, 80);
 }
 
 async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
   const pairs = [];
+  const memStart = await yieldForPriorityWork('pin-topic');
+  if (memStart.highMemory || pinGenState.stopRequested) return pairs;
+
   let wideItems = [];
   let squareItems = [];
 
@@ -3516,7 +3617,8 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
   } catch {
     wideItems = [];
   }
-  await new Promise((r) => setTimeout(r, 350));
+  await yieldForPriorityWork('pin-topic-mid');
+  if (pinGenState.stopRequested) return pairs;
   try {
     squareItems = await fetchPinterestSearchImages(topicObj.avatarQ, 'Square');
   } catch {
@@ -3556,19 +3658,19 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
     return pairs;
   }
 
-  // نفحص مجموعة صغيرة من الأفاتار أولاً لمطابقة أقرب درجة لونية مع كل بنر
+  // نفحص عدداً محدوداً من الأفاتار المصغّرة (~0.15MB للواحدة) لمطابقة أقرب درجة لونية بدون استهلاك ذاكرة
   const avatarPool = [];
-  const avatarTarget = Math.min(avatars.length, maxPairs * 3 + 3);
+  const avatarTarget = Math.min(avatars.length, maxPairs + 3);
   const seenAvatarPoolHashes = new Set();
   for (const avCand of avatars) {
     if (pinGenState.stopRequested) break;
     if (avatarPool.length >= avatarTarget) break;
     const h = extractPinHash(avCand.url);
     if (!h || usedHashes.has(h) || seenAvatarPoolHashes.has(h)) continue;
-    const dec = await fetchDecodablePinterestImage(avCand.url);
+    const dec = await fetchDecodablePinterestImage(avCand.url, 220);
     if (!dec) continue;
-    const ratio = dec.img.width / dec.img.height;
-    if (dec.img.width < 260 || dec.img.height < 260 || ratio < 0.45 || ratio > 1.55) continue;
+    const ratio = dec.origW / dec.origH;
+    if (dec.origW < 260 || dec.origH < 260 || ratio < 0.45 || ratio > 1.55) continue;
     seenAvatarPoolHashes.add(h);
     avatarPool.push({ ...dec, hash: h });
   }
@@ -3582,12 +3684,12 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
     const bh = extractPinHash(bnCand.url);
     if (!bh || usedHashes.has(bh) || seenBannerHashes.has(bh)) continue;
     seenBannerHashes.add(bh);
-    const decBanner = await fetchDecodablePinterestImage(bnCand.url);
+    const decBanner = await fetchDecodablePinterestImage(bnCand.url, 460);
     if (!decBanner) continue;
     if (
-      decBanner.img.width < 460 ||
-      decBanner.img.height < 170 ||
-      decBanner.img.width <= decBanner.img.height * 1.12
+      decBanner.origW < 460 ||
+      decBanner.origH < 170 ||
+      decBanner.origW <= decBanner.origH * 1.12
     ) {
       continue;
     }
@@ -3608,6 +3710,10 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
     if (!chosenAvatar || chosenAvatar.hash === bh) continue;
 
     const previewJpeg = await renderCompactReviewJpeg(decBanner.img, chosenAvatar.img);
+    // تحرير مراجع البكسل فوراً بعد ضغط JPEG
+    decBanner.img = null;
+    chosenAvatar.img = null;
+
     usedHashes.add(bh);
     usedHashes.add(chosenAvatar.hash);
 
@@ -3621,15 +3727,24 @@ async function collectPairsFromTopic(topicObj, maxPairs, usedHashes) {
       previewJpeg,
     });
 
-    await new Promise((r) => setImmediate(r));
+    const memStep = await yieldForPriorityWork('pin-pair');
+    if (memStep.highMemory) break;
   }
 
-  console.log(`[pin] موضوع "${topicObj.label}": تم تجهيز ${pairs.length} بروفايلات متناسقة.`);
+  // تفريغ مخزون الأفاتار المتبقي فوراً لتنظيف الذاكرة
+  avatarPool.length = 0;
+
+  console.log(
+    `[pin] موضوع "${topicObj.label}": تم تجهيز ${pairs.length} بروفايلات (RAM=${getProcessRssMb()}MB).`
+  );
   return pairs;
 }
 
 async function collectPairsFromBoard(boardUrl, maxPairs, usedHashes) {
   const pairs = [];
+  const memStart = await yieldForPriorityWork('pin-board');
+  if (memStart.highMemory || pinGenState.stopRequested) return pairs;
+
   const urls = shuffleInPlace(await fetchPinterestBoardUrls(boardUrl));
   if (urls.length < 2) return pairs;
 
@@ -3643,15 +3758,16 @@ async function collectPairsFromBoard(boardUrl, maxPairs, usedHashes) {
 
   for (const rawUrl of urls) {
     if (pinGenState.stopRequested) break;
-    if (bannerPool.length >= maxPairs * 2 && avatarPool.length >= maxPairs * 2) break;
+    if (bannerPool.length >= maxPairs + 2 && avatarPool.length >= maxPairs + 2) break;
     const h = extractPinHash(rawUrl);
     if (!h || usedHashes.has(h)) continue;
-    const dec = await fetchDecodablePinterestImage(rawUrl);
+    const dec = await fetchDecodablePinterestImage(rawUrl, 440);
     if (!dec) continue;
-    const ratio = dec.img.width / dec.img.height;
-    if (ratio >= 1.25 && dec.img.width >= 520 && dec.img.height >= 200) {
+    const ratio = dec.origW / dec.origH;
+    if (ratio >= 1.2 && dec.origW >= 460 && dec.origH >= 170) {
       bannerPool.push({ ...dec, hash: h });
-    } else if (ratio >= 0.65 && ratio <= 1.35 && dec.img.width >= 320 && dec.img.height >= 320) {
+    } else if (ratio >= 0.48 && ratio <= 1.45 && dec.origW >= 260 && dec.origH >= 260) {
+      dec.img = downscaleImageToFit(dec.img, 220);
       avatarPool.push({ ...dec, hash: h });
     }
   }
@@ -3670,6 +3786,8 @@ async function collectPairsFromBoard(boardUrl, maxPairs, usedHashes) {
     const av = avatarPool.splice(bestIdx, 1)[0];
     if (!av) break;
     const previewJpeg = await renderCompactReviewJpeg(bn.img, av.img);
+    bn.img = null;
+    av.img = null;
     usedHashes.add(bn.hash);
     usedHashes.add(av.hash);
     pairs.push({
@@ -3681,8 +3799,12 @@ async function collectPairsFromBoard(boardUrl, maxPairs, usedHashes) {
       hasGif: Boolean(bn.animated || av.animated),
       previewJpeg,
     });
-    await new Promise((r) => setImmediate(r));
+    const memStep = await yieldForPriorityWork('pin-board-pair');
+    if (memStep.highMemory) break;
   }
+
+  bannerPool.length = 0;
+  avatarPool.length = 0;
 
   return pairs;
 }
@@ -3875,10 +3997,14 @@ async function sendReviewBatchToApprovalChannel(approvalCh, batchIndex, totalBat
   savePinBatchRecord(batchId, batchRecord);
 
   const filenames = pairs.map((_, idx) => `barq-p${idx + 1}.jpg`);
-  const files = pairs.map((p, idx) => {
+  const files = [];
+  for (let idx = 0; idx < pairs.length; idx++) {
+    await yieldForPriorityWork('pin-badge');
+    const p = pairs[idx];
     const numberedBuf = stampReviewBadgeOnJpeg(p.previewJpeg, idx + 1, Boolean(p.hasGif));
-    return new AttachmentBuilder(numberedBuf, { name: filenames[idx] });
-  });
+    p.previewJpeg = null;
+    files.push(new AttachmentBuilder(numberedBuf, { name: filenames[idx] }));
+  }
 
   await approvalCh.send({
     flags: MessageFlags.IsComponentsV2,
@@ -3965,6 +4091,11 @@ async function runPinterestBatchGeneration({
       !pinGenState.stopRequested &&
       guardAttempts < maxAttempts
     ) {
+      const memLoop = await yieldForPriorityWork('pin-gen-loop');
+      if (memLoop.highMemory) {
+        console.warn(`[pin] إيقاف الجولة مؤقتاً لحماية حد الذاكرة (${memLoop.rssMb}MB).`);
+        break;
+      }
       guardAttempts += 1;
       const neededNow = Math.min(perBatch - bufferPairs.length, targetTotal - sentProfiles - bufferPairs.length);
 
@@ -3992,8 +4123,10 @@ async function runPinterestBatchGeneration({
         sentBatches += 1;
         await sendReviewBatchToApprovalChannel(approvalCh, sentBatches, totalBatches, slice);
         sentProfiles += slice.length;
-        // فاصل هادئ بين الدفعات لحماية الذاكرة و Rate Limit
+        // فاصل هادئ بين الدفعات لحماية الذاكرة و Rate Limit مع إعطاء الأولوية لأزرار المعاينة والتحميل
         await new Promise((r) => setTimeout(r, 2000));
+        const memAfterBatch = await yieldForPriorityWork('pin-after-batch');
+        if (memAfterBatch.highMemory) break;
       }
 
       // تهدئة خفيفة بين طلبات البحث
@@ -4602,75 +4735,80 @@ client.on('interactionCreate', async (interaction) => {
 
     // قائمة استبعاد أرقام معيّنة من الدفعة قبل الموافقة (pin_ex:<batchId>|<vaultBatchMsgId>)
     if (interaction.isStringSelectMenu() && interaction.customId.startsWith('pin_ex:')) {
-      const member =
-        interaction.member ||
-        (interaction.guild
-          ? await interaction.guild.members.fetch(interaction.user.id).catch(() => null)
-          : null);
-      if (!isAuthorizedBotUser(interaction.guild, member, interaction.user.id)) {
-        return interaction.reply({
-          content: 'هذه القائمة مخصصة لصاحب السيرفر أو رتبة الإدارة فقط.',
-          flags: MessageFlags.Ephemeral,
+      activeInteractiveCount += 1;
+      try {
+        const member =
+          interaction.member ||
+          (interaction.guild
+            ? await interaction.guild.members.fetch(interaction.user.id).catch(() => null)
+            : null);
+        if (!isAuthorizedBotUser(interaction.guild, member, interaction.user.id)) {
+          return interaction.reply({
+            content: 'هذه القائمة مخصصة لصاحب السيرفر أو رتبة الإدارة فقط.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const payload = interaction.customId.slice('pin_ex:'.length);
+        const [batchId, vaultBatchMsgId = ''] = payload.split('|');
+
+        if (pinPublishActiveBatches.has(batchId)) {
+          return interaction.reply({
+            content: 'جاري نشر هذه الدفعة بالفعل ولا يمكن تعديلها الآن.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const batch = await loadPendingPinBatch(batchId, vaultBatchMsgId);
+        if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) {
+          return interaction.reply({
+            content: 'تعذر العثور على بيانات هذه الدفعة.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        if (batch.published) {
+          return interaction.reply({
+            content: 'تم نشر هذه الدفعة مسبقاً في الروم الأصلي.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const excludedNums = (interaction.values || [])
+          .map((v) => Number.parseInt(v, 10))
+          .filter((n) => Number.isInteger(n) && n >= 1 && n <= batch.items.length)
+          .sort((a, b) => a - b);
+
+        batch.excludedNums = excludedNums;
+        savePinBatchRecord(batchId, batch);
+
+        const mediaUrls = extractMediaUrlsFromComponentsMessage(interaction.message);
+        if (mediaUrls.length === 0) {
+          return interaction.reply({
+            content:
+              excludedNums.length > 0
+                ? `تم تحديث المستبعد: ${excludedNums.map((n) => '#' + n).join(' ، ')}`
+                : 'تم إلغاء جميع الاستبعادات — سيتم نشر الكل عند الموافقة.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        await interaction.update({
+          flags: MessageFlags.IsComponentsV2,
+          components: buildReviewBatchComponents({
+            batchIndex: batch.batchIndex,
+            totalBatches: batch.totalBatches,
+            items: batch.items,
+            mediaUrls,
+            batchId,
+            vaultBatchMsgId: vaultBatchMsgId || batch.vaultBatchMsgId || '',
+            excludedNums,
+          }),
         });
+        return;
+      } finally {
+        activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
       }
-
-      const payload = interaction.customId.slice('pin_ex:'.length);
-      const [batchId, vaultBatchMsgId = ''] = payload.split('|');
-
-      if (pinPublishActiveBatches.has(batchId)) {
-        return interaction.reply({
-          content: 'جاري نشر هذه الدفعة بالفعل ولا يمكن تعديلها الآن.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      const batch = await loadPendingPinBatch(batchId, vaultBatchMsgId);
-      if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) {
-        return interaction.reply({
-          content: 'تعذر العثور على بيانات هذه الدفعة.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      if (batch.published) {
-        return interaction.reply({
-          content: 'تم نشر هذه الدفعة مسبقاً في الروم الأصلي.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      const excludedNums = (interaction.values || [])
-        .map((v) => Number.parseInt(v, 10))
-        .filter((n) => Number.isInteger(n) && n >= 1 && n <= batch.items.length)
-        .sort((a, b) => a - b);
-
-      batch.excludedNums = excludedNums;
-      savePinBatchRecord(batchId, batch);
-
-      const mediaUrls = extractMediaUrlsFromComponentsMessage(interaction.message);
-      if (mediaUrls.length === 0) {
-        return interaction.reply({
-          content:
-            excludedNums.length > 0
-              ? `تم تحديث المستبعد: ${excludedNums.map((n) => '#' + n).join(' ، ')}`
-              : 'تم إلغاء جميع الاستبعادات — سيتم نشر الكل عند الموافقة.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      await interaction.update({
-        flags: MessageFlags.IsComponentsV2,
-        components: buildReviewBatchComponents({
-          batchIndex: batch.batchIndex,
-          totalBatches: batch.totalBatches,
-          items: batch.items,
-          mediaUrls,
-          batchId,
-          vaultBatchMsgId: vaultBatchMsgId || batch.vaultBatchMsgId || '',
-          excludedNums,
-        }),
-      });
-      return;
     }
 
     // زر الموافقة الوحيد تحت كل 10 بروفايلات في روم المراجعة (1587974113501118534)
@@ -4772,6 +4910,8 @@ client.on('interactionCreate', async (interaction) => {
       let failedCount = 0;
       try {
         for (let i = 0; i < itemsToPublish.length; i++) {
+          // إعطاء أولوية فورية لأي مستخدم يضغط معاينة أو تحميل أثناء نشر الدفعة
+          await yieldForPriorityWork('pin-publish');
           const item = itemsToPublish[i];
           try {
             const bannerExt = item.bannerExt || 'jpg';
@@ -4826,8 +4966,10 @@ client.on('interactionCreate', async (interaction) => {
       interaction.isButton() &&
       (interaction.customId.startsWith('barq_pv:') || interaction.customId.startsWith('barq_dl:'))
     ) {
-      // تثبيت الرد فوراً خلال أقل من ثانية لمنع خطأ انتهاء المهلة (3 ثوانٍ) أثناء جلب أو رفع الملفات
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      // أولوية قصوى فورية: نوقف أي سحب/نشر خلفي مؤقتاً حتى يرد البوت على المعاينة أو التحميل فوراً
+      activeInteractiveCount += 1;
+      try {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       const isDownload = interaction.customId.startsWith('barq_dl:');
       const payloadPart = interaction.customId.slice(interaction.customId.indexOf(':') + 1);
@@ -5016,6 +5158,9 @@ client.on('interactionCreate', async (interaction) => {
       await interaction.editReply({
         content: 'الملفات غير موجودة لهذا المنشور (قد يكون منشوراً قديماً قبل ربط الروم المخفي).',
       });
+      } finally {
+        activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
+      }
     }
   } catch (err) {
     console.error('خطأ في البوت:', err);
